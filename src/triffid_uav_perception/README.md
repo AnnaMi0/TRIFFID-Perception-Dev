@@ -160,8 +160,17 @@ over an ordinary video file (no XMP, no gimbal/GPS needed) and emits
 against a 3D Gaussian Splatting (3DGS) reconstruction to recover the real
 3D/GPS coordinates — so the geo-projection step is intentionally skipped here.
 
+By default the output is **geometry-aware**: each detection is reduced to a
+small set of boundary pixel points whose count is decided by the class's
+**GeoJSON Type** in `classes.txt`, and emission is **deduplicated per track**
+(each track id written at most once per second). This keeps the file small and
+polygon-ready — the downstream consumer raycasts the handful of points and
+builds a Point/LineString/Polygon GeoJSON directly.
+
 ```bash
 # Via the runner (recommended) — video under ./uav_videos, every 5th frame
+# Runner video defaults: confidence 0.5, sample-seconds 1.0 (override with
+# VIDEO_CONFIDENCE / SAMPLE_SECONDS env vars).
 ./run_uav.sh video uav_videos/clip.mp4 5
 
 # Or directly (inside the container / with deps installed)
@@ -170,6 +179,8 @@ python -m triffid_uav_perception.uav_node \
     --model /app/best.pt \
     --stride 5 \
     --tracker bytetrack.yaml \
+    --confidence 0.5 \
+    --sample-seconds 1.0 \
     --output /app/samples
 ```
 
@@ -180,14 +191,29 @@ python -m triffid_uav_perception.uav_node \
   `--tracker botsort.yaml` to switch). This is independent from the
   per-image `_next_id` counter used by the GeoJSON path.
 - Processes every `--stride`-th frame (default `5`). `--stride 1` processes
-  every frame.
+  every frame. Tracking always runs on every processed frame for ID stability.
+- **Per-track dedup:** a given track id is *written* at most once every
+  `--sample-seconds` (default `1.0`; `0` = every processed frame). This is what
+  shrinks the output from hundreds of thousands of records to a few thousand.
+- **Boundary points by geometry type** (`classes.txt` "GeoJSON Type"):
+
+  | GeoJSON Type | Points | How |
+  |---|---|---|
+  | `Point` | 1 | mask centroid (bbox centre fallback) |
+  | `Line` | 4 | `cv2.minAreaRect` corners — keeps the structure's height, not just its ground line |
+  | `Polygon` (compact) | 4 | `cv2.minAreaRect` corners |
+  | `Polygon` (large-area) | 8–12 | simplified contour (`cv2.approxPolyDP`) for water, debris, dirt road, road, green/dry/burnt grass, pavement, mud |
+
+- `--full-mask` restores the legacy v2.3 record (full `mask_polygon` +
+  `centroid`) instead of boundary points.
+- `--classes id,label,...` restricts output to an allowlist (default: all).
 - No MQTT, no GeoJSON, no metadata — output is a single JSON file.
 
 ### Output JSON
 
-Written to `<output>/<video-stem>_detections.json`. Only frames containing at
-least one detection are recorded. All coordinates are pixels in the **original
-frame resolution**, origin top-left (`x` = column, `y` = row).
+Written to `<output>/<video-stem>_detections.json`. Only frames with at least
+one *emitted* detection are recorded. All coordinates are pixels in the
+**original frame resolution**, origin top-left (`x` = column, `y` = row).
 
 ```json
 {
@@ -199,6 +225,12 @@ frame resolution**, origin top-left (`x` = column, `y` = row).
   "total_frames": 21071,
   "stride": 5,
   "tracker": "bytetrack.yaml",
+  "confidence": 0.5,
+  "sample_seconds": 1.0,
+  "detail": "boundary",
+  "classes": "all",
+  "geometry_source": "classes.txt",
+  "points_per_geometry": {"Point": 1, "Line": 4, "Polygon": "4 (compact) or 8–12 (large-area classes)"},
   "processed_frames": 4215,
   "frames_with_detections": 1230,
   "total_detections": 5821,
@@ -210,12 +242,12 @@ frame resolution**, origin top-left (`x` = column, `y` = row).
       "detections": [
         {
           "id": 7,
-          "label": "citizen",
-          "class_id": 23,
+          "label": "building",
+          "class_id": 14,
           "confidence": 0.8123,
-          "bbox": [1820.4, 1304.1, 1992.7, 1710.6],
-          "centroid": [1905.2, 1503.8],
-          "mask_polygon": [[1825.0, 1310.0], [1980.0, 1330.0], "..."]
+          "geometry_type": "Polygon",
+          "points": [[1825.0, 1310.0], [1980.0, 1330.0], [1972.0, 1700.0], [1817.0, 1680.0]],
+          "bbox": [1820.4, 1304.1, 1992.7, 1710.6]
         }
       ]
     }
@@ -228,15 +260,18 @@ frame resolution**, origin top-left (`x` = column, `y` = row).
 | `id` | Persistent ByteTrack track ID (stable across frames) |
 | `label` / `class_id` | TRIFFID class name / index |
 | `confidence` | Detection confidence |
+| `geometry_type` | `Point` / `Line` / `Polygon` from `classes.txt` |
+| `points` | Boundary pixels (1 / 4 / 4 / 8–12 per the table above) |
 | `bbox` | `[x1, y1, x2, y2]` pixels |
-| `centroid` | `[cx, cy]` pixels — mask centroid if a mask exists, else bbox centre |
-| `mask_polygon` | List of `[x, y]` contour pixels, or `null` if the model produced no mask |
+
+With `--full-mask`, `geometry_type`/`points` are replaced by `centroid`
+(`[cx, cy]`) and `mask_polygon` (full `[x, y]` contour, or `null` if no mask).
 
 ### Requirements
 
-Video mode needs a YOLO **segmentation** model for `mask_polygon` (the
-default `best.pt` is seg). Tracking uses `lapx` (in `requirements.txt`). GPU
-is strongly recommended for high-resolution footage — see
+Video mode needs a YOLO **segmentation** model for masks (the default
+`best.pt` is seg). Tracking uses `lapx` (in `requirements.txt`). GPU is
+strongly recommended for high-resolution footage — see
 [Docker Setup](#docker-setup) for the NVIDIA runtime configuration.
 
 ---

@@ -165,6 +165,195 @@ _LINE_CLASSES = frozenset([
 ])
 
 
+# ── Video-mode geometry mapping (single source of truth: classes.txt) ──
+#
+# Used ONLY by the video path (process_video / _track_frame). Each class id
+# maps to the "GeoJSON Type" agreed in classes.txt, which decides how many
+# boundary pixel points we emit per detection for downstream 3DGS raycasting:
+#   Point   → 1 point  (centroid)
+#   Line    → 4 points (min-area-rect corners — keeps the structure's height,
+#                       not just its ground line)
+#   Polygon → 4 points (min-area-rect corners), or a simplified 8–12 pt
+#             contour for the large/irregular area classes below.
+# This is intentionally separate from the image-mode GeoJSON rules
+# (_geometry_type_for_class etc.) so the GeoJSON tests stay untouched;
+# aligning the two is future work. Transcribed from classes.txt — edit there
+# and mirror here when the mapping changes.
+_GEOMETRY_TYPE_BY_ID = {
+    0: 'Polygon',   # Water
+    1: 'Line',      # Fence
+    2: 'Polygon',   # Green tree
+    3: 'Point',     # Helmet
+    4: 'Polygon',   # Flame
+    5: 'Polygon',   # Smoke
+    6: 'Point',     # First responder
+    7: 'Point',     # Destroyed vehicle
+    8: 'Point',     # Fire hose
+    9: 'Point',     # SCBA
+    10: 'Point',    # Boot
+    11: 'Polygon',  # Green plant
+    12: 'Point',    # Mask
+    13: 'Point',    # Window
+    14: 'Polygon',  # Building
+    15: 'Polygon',  # Destroyed building
+    16: 'Polygon',  # Debris
+    17: 'Polygon',  # Ladder
+    18: 'Polygon',  # Dirt road
+    19: 'Polygon',  # Dry tree
+    20: 'Line',     # Wall
+    21: 'Point',    # Civilian vehicle
+    22: 'Polygon',  # Road
+    23: 'Point',    # Citizen
+    24: 'Polygon',  # Green grass
+    25: 'Point',    # Pole
+    26: 'Polygon',  # Boat
+    27: 'Polygon',  # Pavement
+    28: 'Polygon',  # Dry grass
+    29: 'Point',    # Animal
+    30: 'Polygon',  # Excavator
+    31: 'Point',    # Door
+    32: 'Polygon',  # Mud
+    33: 'Polygon',  # Barrier
+    34: 'Point',    # Hole in the ground
+    35: 'Point',    # Bag
+    36: 'Polygon',  # Burnt tree
+    37: 'Point',    # Ambulance
+    38: 'Point',    # Fire truck
+    39: 'Point',    # Cone
+    40: 'Polygon',  # Bicycle
+    41: 'Polygon',  # Tower
+    42: 'Polygon',  # Silo
+    43: 'Point',    # Military personnel
+    44: 'Polygon',  # Burnt grass
+    45: 'Point',    # Ax
+    46: 'Point',    # Glove
+    47: 'Polygon',  # Crane
+    48: 'Point',    # Stairs
+    49: 'Polygon',  # Dry plant
+    50: 'Polygon',  # Furniture
+    51: 'Polygon',  # Tank
+    52: 'Point',    # Protective glasses
+    53: 'Polygon',  # Barrel
+    54: 'Point',    # Shovel
+    55: 'Point',    # Fire hydrant
+    56: 'Point',    # Police vehicle
+    57: 'Polygon',  # Burnt plant
+    58: 'Point',    # Army vehicle
+    59: 'Point',    # Chainsaw
+    60: 'Point',    # aerial vehicle
+    61: 'Point',    # Lifesaver
+    62: 'Point',    # Extinguisher
+}
+
+# Large / irregular Polygon classes whose shape isn't captured by 4 corners —
+# these get a simplified contour (~8–12 points) instead. Editable.
+_LARGE_AREA_CLASS_IDS = {
+    0,   # Water
+    16,  # Debris
+    18,  # Dirt road
+    22,  # Road
+    24,  # Green grass
+    27,  # Pavement
+    28,  # Dry grass
+    32,  # Mud
+    44,  # Burnt grass
+}
+
+# How many points each geometry type yields (legend for output metadata).
+_POINTS_PER_GEOMETRY = {
+    'Point': 1,
+    'Line': 4,
+    'Polygon': '4 (compact) or 8–12 (large-area classes)',
+}
+
+
+def _simplify_contour(pts: np.ndarray, lo: int = 8, hi: int = 12,
+                      max_iter: int = 16):
+    """Reduce a contour to between ``lo`` and ``hi`` points via approxPolyDP.
+
+    Bisection-searches the Douglas–Peucker epsilon (as a fraction of the
+    contour perimeter): a larger epsilon yields fewer points. Returns an
+    ``(N, 2)`` array with ``lo <= N <= hi`` when possible (capped at ``hi``),
+    or ``None`` if the contour is degenerate.
+    """
+    cnt = pts.reshape(-1, 1, 2).astype(np.float32)
+    peri = cv2.arcLength(cnt, True)
+    if peri <= 0:
+        return None
+
+    lo_eps, hi_eps = 0.0005, 0.2
+    best = None
+    for _ in range(max_iter):
+        eps = (lo_eps + hi_eps) / 2.0
+        approx = cv2.approxPolyDP(cnt, eps * peri, True).reshape(-1, 2)
+        n = len(approx)
+        if lo <= n <= hi:
+            return approx
+        if n > hi:
+            lo_eps = eps          # too many points → need a larger epsilon
+        else:                     # n < lo → need a smaller epsilon
+            hi_eps = eps
+            best = approx         # densest under-shoot seen so far
+    # No exact landing: cap an over-shoot at hi, else return densest under-shoot.
+    approx = cv2.approxPolyDP(cnt, lo_eps * peri, True).reshape(-1, 2)
+    if len(approx) > hi:
+        return approx[:hi]
+    if len(approx) >= lo:
+        return approx
+    return best
+
+
+def _boundary_points(contour_xy, geometry_type: str, class_id: int,
+                     bbox=None) -> list:
+    """Reduce a detection to a few boundary pixel points for raycasting.
+
+    Parameters
+    ----------
+    contour_xy : array-like or None
+        ``(N, 2)`` mask contour points in original-frame pixels (e.g.
+        ``masks.xy[i]``), or None when the model produced no mask.
+    geometry_type : str
+        ``'Point' | 'Line' | 'Polygon'`` from ``_GEOMETRY_TYPE_BY_ID``.
+    class_id : int
+        Selects the large-area contour branch for Polygon classes.
+    bbox : sequence or None
+        ``[x1, y1, x2, y2]`` fallback when no usable contour is available.
+
+    Returns a list of ``[x, y]`` points rounded to 1 decimal:
+    Point → 1, Line → 4 (min-area-rect corners), Polygon → 4 corners or
+    8–12 simplified-contour points for large-area classes.
+    """
+    def _round(arr):
+        return [[round(float(x), 1), round(float(y), 1)] for x, y in arr]
+
+    pts = None
+    if contour_xy is not None:
+        arr = np.asarray(contour_xy, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[1] == 2 and arr.shape[0] >= 3:
+            pts = arr
+
+    if pts is None:
+        if bbox is None:
+            return []
+        x1, y1, x2, y2 = bbox
+        pts = np.array(
+            [[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32,
+        )
+
+    if geometry_type == 'Point':
+        return _round([[float(pts[:, 0].mean()), float(pts[:, 1].mean())]])
+
+    if geometry_type == 'Polygon' and class_id in _LARGE_AREA_CLASS_IDS:
+        simplified = _simplify_contour(pts)
+        if simplified is not None and len(simplified) >= 3:
+            return _round(simplified)
+        # fall through to the 4-corner min-area-rect on failure
+
+    # Line and compact Polygon → 4 corners of the minimum-area rectangle.
+    box = cv2.boxPoints(cv2.minAreaRect(pts))
+    return _round(box)
+
+
 class UAVPipeline:
     """Main UAV perception pipeline.
 
@@ -304,16 +493,22 @@ class UAVPipeline:
         output_path: Optional[str] = None,
         stride: int = 5,
         tracker: str = 'bytetrack.yaml',
+        sample_seconds: float = 1.0,
+        classes: Optional[set] = None,
+        detail: str = 'boundary',
     ) -> Optional[dict]:
         """Run detection + tracking over a video, emit pixel-space JSON.
 
         For every ``stride``-th frame, runs the YOLO-seg model with
-        persistent track IDs and records, for each detection, its track ID,
-        class label, confidence, and pixel-level coordinates (bounding box,
-        centroid, and segmentation mask polygon) in the *original* frame
-        resolution (origin = top-left).
+        persistent track IDs. Each detection is reduced to a few boundary
+        pixel points (``detail='boundary'``) decided by its ``classes.txt``
+        geometry type, in the *original* frame resolution (origin = top-left).
 
-        Only frames with at least one detection are written.
+        To keep the output small, emission is **deduplicated per track**: a
+        given track id is written at most once every ``sample_seconds``.
+        Tracking still runs on every ``stride`` frame so ids stay stable; only
+        the writing is throttled. Only frames with ≥1 emitted detection are
+        written.
 
         Parameters
         ----------
@@ -326,6 +521,14 @@ class UAVPipeline:
         tracker : str
             Ultralytics tracker config (``bytetrack.yaml`` or
             ``botsort.yaml``).
+        sample_seconds : float
+            Minimum seconds between successive emissions of the same track id
+            (0 = emit on every processed frame).
+        classes : set of int/str, optional
+            Allowlist of class ids and/or labels to keep (None = all classes).
+        detail : str
+            ``'boundary'`` (geometry-aware points) or ``'full'`` (legacy
+            centroid + full mask polygon).
 
         Returns the result dict, or None on failure.
         """
@@ -335,6 +538,8 @@ class UAVPipeline:
             return None
         if stride < 1:
             stride = 1
+        if sample_seconds < 0:
+            sample_seconds = 0.0
 
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
@@ -365,6 +570,7 @@ class UAVPipeline:
         frame_idx = 0
         processed = 0
         total_dets = 0
+        last_emit = {}          # track_id -> timestamp_s of last written record
         t_start = time.time()
 
         while True:
@@ -373,14 +579,31 @@ class UAVPipeline:
                 break
 
             if frame_idx % stride == 0:
-                detections = self._track_frame(frame, tracker)
+                detections = self._track_frame(frame, tracker, detail=detail)
                 processed += 1
-                if detections:
-                    total_dets += len(detections)
+
+                timestamp_s = round(frame_idx / fps, 3)
+                due = []
+                for det in detections:
+                    if classes is not None and not (
+                        det['class_id'] in classes or det['label'] in classes
+                    ):
+                        continue
+                    tid = det['id']
+                    last = last_emit.get(tid)
+                    # New track, untracked (-1), or enough time elapsed → emit.
+                    if (sample_seconds <= 0 or tid < 0 or last is None
+                            or timestamp_s - last >= sample_seconds):
+                        due.append(det)
+                        if tid >= 0:
+                            last_emit[tid] = timestamp_s
+
+                if due:
+                    total_dets += len(due)
                     frames_out.append({
                         'frame_index': frame_idx,
-                        'timestamp_s': round(frame_idx / fps, 3),
-                        'detections': detections,
+                        'timestamp_s': timestamp_s,
+                        'detections': due,
                     })
 
                 if processed % 100 == 0:
@@ -405,6 +628,15 @@ class UAVPipeline:
             'total_frames': total,
             'stride': stride,
             'tracker': tracker,
+            'confidence': self.conf_thresh,
+            'sample_seconds': sample_seconds,
+            'detail': detail,
+            'classes': (
+                sorted(str(c) for c in classes) if classes is not None
+                else 'all'
+            ),
+            'geometry_source': 'classes.txt',
+            'points_per_geometry': _POINTS_PER_GEOMETRY,
             'processed_frames': processed,
             'frames_with_detections': len(frames_out),
             'total_detections': total_dets,
@@ -432,14 +664,23 @@ class UAVPipeline:
 
         return result
 
-    def _track_frame(self, frame: np.ndarray, tracker: str) -> list:
+    def _track_frame(self, frame: np.ndarray, tracker: str,
+                     detail: str = 'boundary') -> list:
         """Run tracked YOLO-seg on one frame, return pixel-space detections.
 
-        Returns a list of dicts with persistent track ``id``, class
-        ``label``/``class_id``, ``confidence``, and pixel coordinates:
-        ``bbox`` ([x1,y1,x2,y2]), ``centroid`` ([cx,cy]), and
-        ``mask_polygon`` (list of [x,y] contour points, or null when the
-        model produced no mask for that detection).
+        Every detection carries the persistent track ``id``, class
+        ``label``/``class_id``, ``confidence``, and ``bbox`` ([x1,y1,x2,y2]).
+        The geometry payload depends on ``detail``:
+
+        ``'boundary'`` (default)
+            A ``geometry_type`` (from ``classes.txt`` via
+            ``_GEOMETRY_TYPE_BY_ID``) and a short ``points`` list — Point→1,
+            Line→4, Polygon→4 (or 8–12 for large-area classes) — ready for
+            downstream 3DGS raycasting.
+        ``'full'``
+            The legacy v2.3 record: a ``centroid`` ([cx,cy]) and the full
+            ``mask_polygon`` (list of [x,y] contour points, or null when the
+            model produced no mask).
         """
         results = self.model.track(
             frame,
@@ -464,33 +705,46 @@ class UAVPipeline:
                     continue
 
                 x1, y1, x2, y2 = boxes.xyxy[i].cpu().numpy().tolist()
+                bbox = [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)]
                 track_id = int(ids[i]) if ids is not None else -1
 
-                # Segmentation polygon in original-frame pixel coordinates.
-                polygon = None
-                centroid = [round((x1 + x2) / 2.0, 1),
-                            round((y1 + y2) / 2.0, 1)]
+                # Mask contour in original-frame pixel coordinates (if any).
+                contour = None
                 if masks is not None and masks.xy is not None and i < len(masks.xy):
                     pts = masks.xy[i]
                     if pts is not None and len(pts) >= 3:
-                        polygon = [[round(float(px), 1), round(float(py), 1)]
-                                   for px, py in pts]
-                        # Use the mask centroid (mean of contour points) —
-                        # more representative than the bbox centre.
-                        arr = np.asarray(pts, dtype=np.float64)
-                        centroid = [round(float(arr[:, 0].mean()), 1),
-                                    round(float(arr[:, 1].mean()), 1)]
+                        contour = pts
 
-                detections.append({
+                det = {
                     'id': track_id,
                     'label': TARGET_CLASSES[cls_id],
                     'class_id': cls_id,
                     'confidence': round(float(boxes.conf[i]), 4),
-                    'bbox': [round(x1, 1), round(y1, 1),
-                             round(x2, 1), round(y2, 1)],
-                    'centroid': centroid,
-                    'mask_polygon': polygon,
-                })
+                    'bbox': bbox,
+                }
+
+                if detail == 'full':
+                    polygon = None
+                    centroid = [round((x1 + x2) / 2.0, 1),
+                                round((y1 + y2) / 2.0, 1)]
+                    if contour is not None:
+                        polygon = [[round(float(px), 1), round(float(py), 1)]
+                                   for px, py in contour]
+                        # Mask centroid (mean of contour points) — more
+                        # representative than the bbox centre.
+                        arr = np.asarray(contour, dtype=np.float64)
+                        centroid = [round(float(arr[:, 0].mean()), 1),
+                                    round(float(arr[:, 1].mean()), 1)]
+                    det['centroid'] = centroid
+                    det['mask_polygon'] = polygon
+                else:
+                    geom = _GEOMETRY_TYPE_BY_ID.get(cls_id, 'Polygon')
+                    det['geometry_type'] = geom
+                    det['points'] = _boundary_points(
+                        contour, geom, cls_id, bbox=bbox,
+                    )
+
+                detections.append(det)
 
         return detections
 
@@ -801,6 +1055,16 @@ def main():
     video_group.add_argument('--tracker', type=str, default='bytetrack.yaml',
                              help='Ultralytics tracker config: bytetrack.yaml '
                                   'or botsort.yaml (default: bytetrack.yaml)')
+    video_group.add_argument('--sample-seconds', type=float, default=1.0,
+                             help='Min seconds between emissions of the same '
+                                  'track id; 0 = every processed frame '
+                                  '(default: 1.0)')
+    video_group.add_argument('--full-mask', action='store_true',
+                             help='Emit legacy full mask polygons + centroid '
+                                  'instead of geometry-aware boundary points')
+    video_group.add_argument('--classes', type=str, default=None,
+                             help='Comma-separated class ids and/or labels to '
+                                  'keep (default: all classes)')
 
     # FUTURISED API options
     api_group = parser.add_argument_group('FUTURISED API options')
@@ -867,11 +1131,23 @@ def main():
         elif args.watch:
             _watch_directory(pipeline, args.watch)
         elif args.video:
+            class_filter = None
+            if args.classes:
+                class_filter = set()
+                for tok in args.classes.split(','):
+                    tok = tok.strip()
+                    if not tok:
+                        continue
+                    # Accept either numeric ids or class labels.
+                    class_filter.add(int(tok) if tok.isdigit() else tok.lower())
             result = pipeline.process_video(
                 args.video,
                 output_path=args.output,
                 stride=args.stride,
                 tracker=args.tracker,
+                sample_seconds=args.sample_seconds,
+                classes=class_filter,
+                detail='full' if args.full_mask else 'boundary',
             )
             if result is not None:
                 print(json.dumps({

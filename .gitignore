@@ -11,6 +11,10 @@ output_rosbag/
 *.mp4
 *.MP4
 uav_data/
+uav_videos/
+
+# Video-mode detection runs (can be very large)
+uav_samples/*_detections.json
 
 # ROS2 colcon build artifacts
 build/

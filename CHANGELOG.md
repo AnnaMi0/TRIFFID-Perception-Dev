@@ -6,6 +6,60 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [2.4.0] — 2026-06-21
+
+### Changed — UAV Video Mode: geometry-aware output + per-track dedup
+
+The v2.3 video mode worked but produced **very large, noisy** output: tracking
+gave stable IDs but did no deduplication, so every tracked object was re-emitted
+on *every* processed frame with its full ~200-point mask polygon, for all
+classes (≈435k records / 4.1 GB on the campus clip). This release makes the
+output small and polygon-ready while leaving the image/batch/watch/poll-api
+modes, geo-projection, GeoJSON output, and all prior unit tests untouched.
+
+- **Geometry-aware boundary points** (`uav_node.py`). Each detection is now
+  reduced to a few boundary pixel points whose count is decided by the class's
+  **GeoJSON Type** in `classes.txt`:
+  - `Point` → 1 (mask centroid), `Line` → 4 (`cv2.minAreaRect` corners — keeps
+    the structure's height, not just its ground line), `Polygon` → 4 corners,
+    or **8–12** simplified-contour points (`cv2.approxPolyDP`) for large/
+    irregular area classes (water, debris, dirt road, road, green/dry/burnt
+    grass, pavement, mud).
+  - New tables `_GEOMETRY_TYPE_BY_ID` (transcribed from `classes.txt`) and
+    `_LARGE_AREA_CLASS_IDS`, plus helpers `_boundary_points()` and
+    `_simplify_contour()`. The image-mode GeoJSON rules
+    (`_geometry_type_for_class`, `_POINT_CLASSES`, `_LINE_CLASSES`) are
+    deliberately left alone; aligning them to `classes.txt` is future work.
+
+- **Per-track temporal dedup** (`process_video`). A track id is *written* at
+  most once every `--sample-seconds` (default `1.0`; `0` = every frame).
+  `model.track` still runs on every `--stride` frame for ID stability — only
+  emission is throttled. Expected effect on the campus clip: record count drops
+  from ~435k to a few thousand and file size from ~4 GB to tens of MB.
+
+- **New flags** (`uav_node.py` + `run_uav.sh`): `--sample-seconds` (default
+  `1.0`), `--full-mask` (restore the legacy v2.3 `centroid` + full
+  `mask_polygon` record), `--classes id,label,...` (allowlist, default all).
+  `run_uav.sh video` now defaults to `--confidence 0.5` and `--sample-seconds
+  1.0` (override via `VIDEO_CONFIDENCE` / `SAMPLE_SECONDS`); the image-mode
+  default `--confidence 0.35` is unchanged.
+
+- **Record schema** (`detail='boundary'`, default): `id`, `label`, `class_id`,
+  `confidence`, `geometry_type`, `points`, `bbox`. Top-level metadata gains
+  `confidence`, `sample_seconds`, `detail`, `classes`, `geometry_source`
+  (`"classes.txt"`), and a `points_per_geometry` legend.
+
+- **Tests**: added `TestGeometryMapping`, `TestBoundaryPoints`, and
+  `TestVideoDedup` (boundary reduction + dedup verified with synthetic
+  contours/frames, no YOLO/GPU needed). Suite is green (62 tests).
+
+### Guard
+
+- `.gitignore`: ignore `uav_videos/` and `uav_samples/*_detections.json` so
+  large run artifacts are never staged.
+
+---
+
 ## [2.3.0] — 2026-06-09
 
 ### Added — UAV Video Mode (pixel-space output for 3DGS raycasting)

@@ -8,7 +8,7 @@
 #   ./run_uav.sh process <image>    # Process a single image
 #   ./run_uav.sh batch [dir]        # Process all images in directory
 #   ./run_uav.sh watch [dir]        # Watch directory for new images
-#   ./run_uav.sh video <vid> [N]    # Process video → pixel-space JSON (every Nth frame, default 5)
+#   ./run_uav.sh video <vid> [N]    # Process video → geometry-aware pixel JSON (every Nth frame, default 5)
 #   ./run_uav.sh poll-api            # Poll FUTURISED API for new images
 #   ./run_uav.sh stop               # Stop container
 #   ./run_uav.sh shell              # Open bash inside the container
@@ -24,6 +24,10 @@
 #   MQTT_TOPIC  MQTT topic                         (default: triffid/uav/geojson)
 #   IMGSZ       YOLO input size                    (default: 1280)
 #
+# Video mode:
+#   VIDEO_CONFIDENCE  Detection threshold for video (default: 0.5)
+#   SAMPLE_SECONDS    Min seconds between emissions of the same track id
+#                                                    (default: 1.0, 0 = every frame)
 # FUTURISED API:
 #   FUTURISED_MEDIA_API_KEY   Media Files API key (required for poll-api)
 #   FUTURISED_ORG_ID          Organisation UUID (has default)
@@ -209,9 +213,16 @@ cmd_video() {
         return 1
     fi
 
-    echo "▸ Processing video: $vid → $container_path (every ${stride} frame)"
+    # Video mode defaults: higher confidence and once-per-second dedup.
+    # These override the image-mode --confidence already in $PY_ARGS
+    # (argparse takes the last value for a repeated flag).
+    local conf="${VIDEO_CONFIDENCE:-0.5}"
+    local sample="${SAMPLE_SECONDS:-1.0}"
+
+    echo "▸ Processing video: $vid → $container_path (every ${stride} frame, " \
+         "conf=${conf}, sample=${sample}s)"
     docker exec "$CONTAINER" bash -c \
-        "PYTHONPATH=/app/src/triffid_uav_perception $PY_CMD $PY_ARGS --video $container_path --stride $stride --output /app/samples"
+        "PYTHONPATH=/app/src/triffid_uav_perception $PY_CMD $PY_ARGS --video $container_path --stride $stride --confidence $conf --sample-seconds $sample --output /app/samples"
     echo "✓ Done. Detections JSON in ./uav_samples/"
 }
 

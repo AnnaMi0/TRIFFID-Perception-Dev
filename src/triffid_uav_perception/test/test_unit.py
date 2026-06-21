@@ -36,6 +36,9 @@ from triffid_uav_perception.uav_node import (
     TARGET_CLASSES,
     _CLASS_COLORS,
     _CLASS_CATEGORIES,
+    _GEOMETRY_TYPE_BY_ID,
+    _LARGE_AREA_CLASS_IDS,
+    _boundary_points,
 )
 from triffid_uav_perception.api_client import (
     FuturisedClient,
@@ -492,6 +495,147 @@ class TestGeoJSONOutput:
         parsed = json.loads(text)
         assert parsed['type'] == 'FeatureCollection'
         assert len(parsed['features']) == 1
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Video-mode geometry tests
+# ═══════════════════════════════════════════════════════════════════
+
+class TestGeometryMapping:
+
+    def test_every_class_has_geometry_type(self):
+        for cls_id in TARGET_CLASSES:
+            assert cls_id in _GEOMETRY_TYPE_BY_ID, f'{cls_id} missing geometry'
+            assert _GEOMETRY_TYPE_BY_ID[cls_id] in ('Point', 'Line', 'Polygon')
+
+    def test_known_class_types(self):
+        assert _GEOMETRY_TYPE_BY_ID[14] == 'Polygon'   # Building
+        assert _GEOMETRY_TYPE_BY_ID[20] == 'Line'      # Wall
+        assert _GEOMETRY_TYPE_BY_ID[1] == 'Line'       # Fence
+        assert _GEOMETRY_TYPE_BY_ID[13] == 'Point'     # Window
+        assert _GEOMETRY_TYPE_BY_ID[21] == 'Point'     # Civilian vehicle
+
+    def test_large_area_classes_are_polygons(self):
+        for cls_id in _LARGE_AREA_CLASS_IDS:
+            assert _GEOMETRY_TYPE_BY_ID[cls_id] == 'Polygon'
+
+
+class TestBoundaryPoints:
+
+    def test_point_returns_centroid(self):
+        contour = [[0, 0], [10, 0], [10, 10], [0, 10]]
+        pts = _boundary_points(contour, 'Point', 23)
+        assert len(pts) == 1
+        assert pts[0] == pytest.approx([5.0, 5.0])
+
+    def test_polygon_compact_returns_four_corners(self):
+        contour = [[0, 0], [10, 0], [10, 10], [0, 10]]
+        pts = _boundary_points(contour, 'Polygon', 14)  # Building (compact)
+        assert len(pts) == 4
+
+    def test_line_returns_four_corners_keeping_height(self):
+        # Wide, short wall: 4 corners must span BOTH extents (height retained).
+        contour = [[0, 0], [100, 0], [100, 5], [0, 5]]
+        pts = _boundary_points(contour, 'Line', 20)
+        assert len(pts) == 4
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        assert max(xs) - min(xs) == pytest.approx(100, abs=1)
+        assert max(ys) - min(ys) == pytest.approx(5, abs=1)
+
+    def test_large_area_returns_simplified_contour(self):
+        # Many-sided polygon (class 22 Road) → 8–12 simplified points.
+        n = 40
+        contour = [[100 + 100 * math.cos(2 * math.pi * k / n),
+                    100 + 100 * math.sin(2 * math.pi * k / n)]
+                   for k in range(n)]
+        pts = _boundary_points(contour, 'Polygon', 22)
+        assert 8 <= len(pts) <= 12
+
+    def test_bbox_fallback_when_no_contour(self):
+        bbox = [0, 0, 20, 10]
+        pt = _boundary_points(None, 'Point', 23, bbox=bbox)
+        assert pt[0] == pytest.approx([10.0, 5.0])
+        poly = _boundary_points(None, 'Polygon', 14, bbox=bbox)
+        assert len(poly) == 4
+
+    def test_points_rounded_to_one_decimal(self):
+        contour = [[0.123, 0.987], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]
+        pts = _boundary_points(contour, 'Point', 23)
+        for x, y in pts:
+            assert round(x, 1) == x
+            assert round(y, 1) == y
+
+
+class _FakeCap:
+    """Minimal cv2.VideoCapture stand-in yielding ``n_frames`` blank frames."""
+
+    def __init__(self, n_frames, fps):
+        self._n = n_frames
+        self._fps = fps
+        self._i = 0
+
+    def isOpened(self):
+        return True
+
+    def get(self, prop):
+        import cv2
+        if prop == cv2.CAP_PROP_FPS:
+            return self._fps
+        if prop == cv2.CAP_PROP_FRAME_COUNT:
+            return self._n
+        return 0
+
+    def read(self):
+        if self._i < self._n:
+            self._i += 1
+            return True, np.zeros((4, 4, 3), dtype=np.uint8)
+        return False, None
+
+    def release(self):
+        pass
+
+
+class TestVideoDedup:
+    """Per-track temporal dedup in process_video (no YOLO/GPU needed)."""
+
+    def _run(self, sample_seconds):
+        p = UAVPipeline.__new__(UAVPipeline)
+        p.model = MagicMock()
+        p.conf_thresh = 0.5
+        p.yolo_imgsz = 1280
+
+        det = {
+            'id': 5, 'label': 'building', 'class_id': 14,
+            'confidence': 0.9, 'bbox': [0, 0, 4, 4],
+            'geometry_type': 'Polygon', 'points': [[0.0, 0.0]],
+        }
+        # Same track id every processed frame.
+        p._track_frame = lambda frame, tracker, detail='boundary': [dict(det)]
+
+        # fps=10, stride=4 → processes frame 0 (t=0.0s) and frame 4 (t=0.4s).
+        with patch('triffid_uav_perception.uav_node.cv2.VideoCapture',
+                   return_value=_FakeCap(5, 10.0)):
+            return p.process_video('x.mp4', stride=4,
+                                   sample_seconds=sample_seconds)
+
+    def test_throttled_within_window(self):
+        res = self._run(1.0)         # 0.4s apart, window 1s → only first emits
+        assert res['frames_with_detections'] == 1
+        assert res['total_detections'] == 1
+
+    def test_emits_after_window(self):
+        res = self._run(0.3)         # 0.4s apart, window 0.3s → both emit
+        assert res['frames_with_detections'] == 2
+        assert res['total_detections'] == 2
+
+    def test_metadata_legend_present(self):
+        res = self._run(1.0)
+        assert res['geometry_source'] == 'classes.txt'
+        assert res['sample_seconds'] == 1.0
+        assert res['detail'] == 'boundary'
+        assert res['classes'] == 'all'
+        assert 'points_per_geometry' in res
 
 
 # ═══════════════════════════════════════════════════════════════════
