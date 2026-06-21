@@ -1,0 +1,46 @@
+# Rosbag data (17 GB binary — share separately)
+rosbag2_active_*/
+*.db3
+*.bag
+rosbag.zip
+new_rosbag/
+predictions_rosbag/
+output_rosbag/
+
+# Large media files
+*.mp4
+*.MP4
+uav_data/
+
+# ROS2 colcon build artifacts
+build/
+install/
+log/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+.venv/
+
+# Editor / OS
+.vscode/
+*.swp
+*~
+.DS_Store
+
+# Secrets / credentials
+*.env
+secrets.yaml
+mqtt_traces/*.jsonl
+futurised_api.txt
+telesto_backend.txt
+
+# Downloaded drone images (fetched via API, can be large)
+uav_images/
+uav_data/
+
+predictions_rosbag.zip
+output_rosbag/

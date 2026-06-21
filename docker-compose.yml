@@ -1,0 +1,39 @@
+services:
+  perception:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: triffid_perception:latest
+    container_name: triffid_perception
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1            # use 1 GPU (change to "all" for both)
+              capabilities: [gpu]
+
+    volumes:
+      - ./src:/ws/src                          # source code (editable from host)
+      - ./new_rosbag/rosbag2_active_20260310_175414/:/ws/rosbag:ro     # rosbag (read-only)
+      - ./install:/ws/install                  # persist build artifacts
+      - ./build:/ws/build                      # persist build artifacts
+      - ./log:/ws/log                          # persist logs
+      - ./cyclonedds.xml:/ws/cyclonedds.xml:ro # DDS config
+      - ./best.pt:/ws/best.pt:ro               # YOLO model weights
+      - ./samples:/ws/samples                  # collected output samples
+      - ./output_rosbag:/ws/output_rosbag      # recorded output rosbag
+
+    network_mode: host    # shares host network so ROS2 DDS works seamlessly
+    ipc: host             # shared memory for fast DDS transport
+
+    environment:
+      - ROS_DOMAIN_ID=42
+      - CYCLONEDDS_URI=file:///ws/cyclonedds.xml
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - MQTT_PORT
+
+    stdin_open: true
+    tty: true

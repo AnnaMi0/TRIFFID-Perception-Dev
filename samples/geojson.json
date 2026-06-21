@@ -1,0 +1,55 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": "265",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              13.35163725566424,
+              49.72627809254916
+            ],
+            [
+              13.351606620892081,
+              49.7262791858987
+            ],
+            [
+              13.351609482479525,
+              49.72631269158395
+            ],
+            [
+              13.351640117251682,
+              49.72631159823441
+            ],
+            [
+              13.35163725566424,
+              49.72627809254916
+            ]
+          ]
+        ]
+      },
+      "properties": {
+        "class": "building",
+        "id": "265",
+        "confidence": 0.5998361110687256,
+        "category": "infrastructure",
+        "detection_type": "seg",
+        "source": "ugv",
+        "local_frame": false,
+        "altitude_m": 397.85,
+        "height_m": 3.19,
+        "marker-color": "#708090",
+        "marker-size": "medium",
+        "marker-symbol": "building",
+        "stroke": "#708090",
+        "stroke-width": 2,
+        "stroke-opacity": 1.0,
+        "fill": "#708090",
+        "fill-opacity": 0.25
+      }
+    }
+  ]
+}
