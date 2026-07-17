@@ -2046,6 +2046,25 @@ class TestMergeFeatures:
             )
         assert len(acc) == 1
 
+    def test_local_frame_collapses_per_track(self):
+        # No GPS: features bypass spatial dedup but must still collapse
+        # by (class, track id) instead of growing every frame.
+        def _local(track_id, conf):
+            f = _gps_feature(track_id, 'building', conf, 2.0, 1.0)
+            f['properties']['local_frame'] = True
+            return f
+
+        acc = []
+        for i in range(10):
+            acc = _merge_features(acc, [_local(42, 0.5 + i * 0.01)],
+                                  radius_m=3.0)
+        assert len(acc) == 1
+        assert acc[0]['properties']['confidence'] == pytest.approx(0.59)
+
+        # A different track id stays separate
+        acc = _merge_features(acc, [_local(43, 0.9)], radius_m=3.0)
+        assert len(acc) == 2
+
 
 class TestAtomicWrite:
 

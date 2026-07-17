@@ -2,3 +2,4 @@ numpy<2
 opencv-python-headless
 ultralytics
 lapx        # ByteTrack/BoT-SORT association (ultralytics model.track)
+pytest      # unit tests (run_uav.sh test)

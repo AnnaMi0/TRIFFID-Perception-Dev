@@ -165,10 +165,21 @@ def _deduplicate_features(features: list, radius_m: float) -> list:
 def _merge_features(accumulated: list, new: list, radius_m: float) -> list:
     """Merge new features into the accumulated set with spatial dedup.
 
-    Growth is bounded by the dedup: repeated sightings of the same object
-    collapse to the single highest-confidence feature within *radius_m*.
+    Growth is bounded: GPS features collapse to the single highest-
+    confidence one within *radius_m* (per class), and local-frame features
+    — which bypass the spatial dedup because they have no GPS coordinates —
+    collapse to the newest one per (class, track id).
     """
-    return _deduplicate_features(accumulated + new, radius_m)
+    latest_local = {}
+    gps_feats = []
+    for feat in accumulated + new:
+        props = feat.get('properties', {})
+        if props.get('local_frame', False):
+            key = (props.get('class', ''), props.get('id', ''))
+            latest_local[key] = feat        # later (newer) entries win
+        else:
+            gps_feats.append(feat)
+    return _deduplicate_features(gps_feats, radius_m) + list(latest_local.values())
 
 
 def _atomic_write_geojson(path, collection: dict) -> None:
