@@ -34,6 +34,11 @@
 #                    (default: 0 = write GeoJSON snapshots to UGV_OUTPUT_DIR)
 #   UGV_OUTPUT_DIR   Snapshot dir inside container  (default: /ws/samples → ./samples/)
 #   UGV_PUBLISH_PERIOD  Seconds between flushes     (default: 5.0)
+#   BRIDGE_ENABLED   1 = launch the separate MQTT→TELESTO bridge, which
+#                    syncs merged UGV detections to the real backend every
+#                    2s regardless of UGV_POST_API (default: 1). Set to 0
+#                    to disable it. To run with NO backend posting at all:
+#                    leave UGV_POST_API=0 (default) AND set BRIDGE_ENABLED=0.
 #   TELESTO_BASE_URL      TELESTO Map Manager endpoint   (default: built-in)
 #   TELESTO_OBSERVER_URL  TELESTO Observer endpoint      (default: built-in)
 #   BRIDGE_SAVE_SAMPLES   Set to 1 to save merged GeoJSON to ./samples/ instead of uploading
@@ -65,6 +70,7 @@ MQTT_PORT="${MQTT_PORT:-1883}"
 UGV_POST_API="${UGV_POST_API:-0}"
 UGV_OUTPUT_DIR="${UGV_OUTPUT_DIR:-/ws/samples}"
 UGV_PUBLISH_PERIOD="${UGV_PUBLISH_PERIOD:-5.0}"
+BRIDGE_ENABLED="${BRIDGE_ENABLED:-1}"
 TELESTO_BASE_URL="${TELESTO_BASE_URL:-}"
 TELESTO_OBSERVER_URL="${TELESTO_OBSERVER_URL:-}"
 
@@ -173,14 +179,21 @@ cmd_start() {
     docker exec -d "$CONTAINER" bash -c "$ROS_ENV && ros2 run triffid_ugv_perception geojson_bridge \
         --ros-args $_bridge_params 2>&1 | tee /tmp/geojson.log"
 
-    # Launch MQTT→TELESTO bridge
-    echo "▸ Launching TELESTO bridge..."
-    local _bridge_args="--mqtt-host localhost --mqtt-port $MQTT_PORT"
-    [ -n "$TELESTO_BASE_URL" ]     && _bridge_args="$_bridge_args --telesto-base $TELESTO_BASE_URL"
-    [ -n "$TELESTO_OBSERVER_URL" ] && _bridge_args="$_bridge_args --telesto-observer $TELESTO_OBSERVER_URL"
-    [ "${BRIDGE_SAVE_SAMPLES:-}" = "1" ] && _bridge_args="$_bridge_args --samples-dir /ws/samples"
-    docker exec -d "$CONTAINER" bash -c \
-        "PYTHONPATH=/ws/src python3 -m triffid_telesto.bridge $_bridge_args 2>&1 | tee /tmp/bridge.log"
+    # Launch MQTT→TELESTO bridge (the separate process that syncs merged
+    # UGV+UAV MQTT data to the real TELESTO backend every 2s — independent
+    # of UGV_POST_API, which only controls geojson_bridge's own periodic
+    # flush). Set BRIDGE_ENABLED=0 to skip it entirely.
+    if [ "$BRIDGE_ENABLED" = "1" ]; then
+        echo "▸ Launching TELESTO bridge (syncs to backend every 2s)..."
+        local _bridge_args="--mqtt-host localhost --mqtt-port $MQTT_PORT"
+        [ -n "$TELESTO_BASE_URL" ]     && _bridge_args="$_bridge_args --telesto-base $TELESTO_BASE_URL"
+        [ -n "$TELESTO_OBSERVER_URL" ] && _bridge_args="$_bridge_args --telesto-observer $TELESTO_OBSERVER_URL"
+        [ "${BRIDGE_SAVE_SAMPLES:-}" = "1" ] && _bridge_args="$_bridge_args --samples-dir /ws/samples"
+        docker exec -d "$CONTAINER" bash -c \
+            "PYTHONPATH=/ws/src python3 -m triffid_telesto.bridge $_bridge_args 2>&1 | tee /tmp/bridge.log"
+    else
+        echo "▸ TELESTO bridge disabled (BRIDGE_ENABLED=0) — no backend sync."
+    fi
 
     if [ "$SOURCE" = "bag" ]; then
         # Wait for YOLO model to load
@@ -375,6 +388,10 @@ cmd_bridge_test() {
 cmd_full_test() {
     local wait="${1:-30}"
     _ensure_running
+    if [ "$BRIDGE_ENABLED" != "1" ]; then
+        echo "✗ full-test watches the TELESTO bridge log — it needs BRIDGE_ENABLED=1 (the current run's setting)."
+        exit 1
+    fi
 
     # Restart rosbag from the beginning so the UGV pipeline produces detections immediately.
     echo "▸ Restarting rosbag playback from start..."
