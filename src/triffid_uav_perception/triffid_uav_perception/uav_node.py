@@ -6,11 +6,12 @@ Standalone pipeline (no ROS2) that processes drone video:
   1. Read frames from a video file (offline recording; a live FUTURISED
      API stream will plug in here later — see api_client.py)
   2. Run the YOLO-seg model with persistent ByteTrack IDs across frames
-  3. Reduce each detection to a few boundary pixel points, decided by its
-     classes.txt geometry type (Point / Line / Polygon)
+  3. Reduce each detection to a handful of independent pixel sample points
+     (not an outline) — how many is decided by its classes.txt geometry
+     type (Point / Line / Polygon), purely to control sampling density
   4. Save one GeoJSON FeatureCollection per video, in PIXEL coordinates —
-     a downstream consumer raycasts those pixels against a 3D Gaussian
-     Splatting reconstruction to recover real-world coordinates
+     a downstream consumer raycasts each point independently against a
+     3D Gaussian Splatting reconstruction to recover real-world coordinates
   5. Optionally (--post-telesto, off by default) upload the collection to
      the TELESTO backend — only meaningful once coordinates are geographic
 
@@ -323,14 +324,20 @@ def _detection_to_pixel_feature(det: dict, frame_index: int,
                                 timestamp_s: float) -> dict:
     """Convert one tracked detection into a pixel-space GeoJSON Feature.
 
-    Geometry follows the classes.txt mapping: ``Point`` → Point,
-    ``Line`` → LineString, ``Polygon`` → Polygon with a **closed** ring
-    (first position repeated last — a TELESTO backend requirement).
-    Coordinates are ``[x, y]`` pixels in the original frame resolution;
-    a downstream 3DGS raycast turns them into geographic coordinates.
+    The geometry is a **bag of independent sample points** for raycasting,
+    not an outline: single-point classes (``classes.txt`` "Point") become a
+    GeoJSON ``Point``; everything else (``Line``/``Polygon`` classes, which
+    just get more sample points — 4, or 8-12 for large-area classes) becomes
+    a GeoJSON ``MultiPoint``. There is no implied ordering, connectivity, or
+    closed boundary between the points — each one is meant to be raycast
+    independently against the 3DGS reconstruction. ``classes_txt_geometry``
+    keeps the original classes.txt classification for traceability only; it
+    does not describe the shape of ``geometry`` here.
 
-    Properties mirror the UGV geojson_bridge feature schema so both
-    platforms render consistently on the TELESTO map.
+    Coordinates are ``[x, y]`` pixels in the original frame resolution.
+
+    Properties otherwise mirror the UGV geojson_bridge feature schema so
+    both platforms render consistently on the TELESTO map.
     """
     label = det['label']
     points = det['points']
@@ -338,10 +345,8 @@ def _detection_to_pixel_feature(det: dict, frame_index: int,
 
     if geom_type == 'Point':
         geometry = {"type": "Point", "coordinates": points[0]}
-    elif geom_type == 'Line':
-        geometry = {"type": "LineString", "coordinates": points}
     else:
-        geometry = {"type": "Polygon", "coordinates": [points + [points[0]]]}
+        geometry = {"type": "MultiPoint", "coordinates": points}
 
     track_id = str(det['id'])
     feature = {
@@ -359,21 +364,12 @@ def _detection_to_pixel_feature(det: dict, frame_index: int,
             "detection_type": "seg",
             "source": "uav",
             "coordinate_space": "pixel",
+            "classes_txt_geometry": geom_type,
             "marker-color": _CLASS_COLORS.get(label, '#808080'),
             "marker-size": "medium",
             "marker-symbol": _CLASS_SYMBOLS.get(label, 'marker'),
         },
     }
-
-    # SimpleStyle extras for Polygon and LineString
-    props = feature["properties"]
-    if geometry['type'] in ('Polygon', 'LineString'):
-        props["stroke"] = props["marker-color"]
-        props["stroke-width"] = 2
-        props["stroke-opacity"] = 1.0
-    if geometry['type'] == 'Polygon':
-        props["fill"] = props["marker-color"]
-        props["fill-opacity"] = 0.25
 
     return feature
 
@@ -472,10 +468,10 @@ class UAVPipeline:
         """Run detection + tracking over a video, emit pixel-space GeoJSON.
 
         For every ``stride``-th frame, runs the YOLO-seg model with
-        persistent track IDs. Each detection is reduced to a few boundary
-        pixel points decided by its ``classes.txt`` geometry type, in the
-        *original* frame resolution (origin = top-left), and becomes one
-        GeoJSON Feature.
+        persistent track IDs. Each detection is reduced to a few independent
+        pixel sample points (count decided by its ``classes.txt`` geometry
+        type — not an outline), in the *original* frame resolution
+        (origin = top-left), and becomes one GeoJSON Feature.
 
         To keep the output small, emission is **deduplicated per track**: a
         given track id is written at most once every ``sample_seconds``.

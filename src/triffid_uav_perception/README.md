@@ -91,14 +91,20 @@ Environment variables (see `./run_uav.sh help`):
 - **Per-track dedup:** a given track id is *emitted* at most once every
   `--sample-seconds` (default `1.0`). This is what shrinks the output from
   hundreds of thousands of records to a few thousand.
-- **Boundary points by geometry type** (`classes.txt` "GeoJSON Type"):
+- **Sample point count by classes.txt "GeoJSON Type"** — this only controls
+  *how many* independent pixel points get sampled per detection; it does
+  **not** describe a shape. There is no outline, no implied ordering or
+  connectivity between the points, and rings are never closed — each point
+  is meant to be raycast independently against the 3DGS reconstruction, so
+  forcing them into a polygon boundary would misrepresent what they are
+  (and can actively hurt raycasting if a consumer treats them as an edge).
 
-  | GeoJSON Type | Points | How |
+  | classes.txt Type | Points | How |
   |---|---|---|
   | `Point` | 1 | mask centroid (bbox centre fallback) |
-  | `Line` | 4 | `cv2.minAreaRect` corners — keeps the structure's height, not just its ground line |
+  | `Line` | 4 | `cv2.minAreaRect` corners — spread across the structure's height, not just its ground line |
   | `Polygon` (compact) | 4 | `cv2.minAreaRect` corners |
-  | `Polygon` (large-area) | 8–12 | simplified contour (`cv2.approxPolyDP`) for water, debris, dirt road, road, green/dry/burnt grass, pavement, mud |
+  | `Polygon` (large-area) | 8–12 | simplified contour (`cv2.approxPolyDP`) for water, debris, dirt road, road, green/dry/burnt grass, pavement, mud — more samples across a bigger/irregular area |
 
 - `--classes id,label,...` restricts output to an allowlist (default: all).
 
@@ -111,9 +117,10 @@ FeatureCollection per video with a top-level `metadata` foreign member
 
 **Coordinates are pixels** in the original frame resolution, origin top-left
 (`x` = column, `y` = row) — flagged per feature via
-`properties.coordinate_space: "pixel"`. Polygon rings are **closed** (first
-position repeated last), as the TELESTO backend requires, so the file becomes
-backend-ready the moment the 3DGS raycast swaps pixels for `[lon, lat]`.
+`properties.coordinate_space: "pixel"`. Geometry is always **`Point`** (1
+position) or **`MultiPoint`** (several independent positions, no closure,
+no implied shape) — never `LineString`/`Polygon` — since these are raw
+raycasting samples, not a detection outline.
 
 ```json
 {
@@ -141,10 +148,9 @@ backend-ready the moment the 3DGS raycast swaps pixels for `[lon, lat]`.
       "type": "Feature",
       "id": "7",
       "geometry": {
-        "type": "Polygon",
-        "coordinates": [[[1825.0, 1310.0], [1980.0, 1330.0],
-                         [1972.0, 1700.0], [1817.0, 1680.0],
-                         [1825.0, 1310.0]]]
+        "type": "MultiPoint",
+        "coordinates": [[1825.0, 1310.0], [1980.0, 1330.0],
+                        [1972.0, 1700.0], [1817.0, 1680.0]]
       },
       "properties": {
         "class": "building",
@@ -157,14 +163,10 @@ backend-ready the moment the 3DGS raycast swaps pixels for `[lon, lat]`.
         "detection_type": "seg",
         "source": "uav",
         "coordinate_space": "pixel",
+        "classes_txt_geometry": "Polygon",
         "marker-color": "#708090",
         "marker-size": "medium",
-        "marker-symbol": "building",
-        "stroke": "#708090",
-        "stroke-width": 2,
-        "stroke-opacity": 1.0,
-        "fill": "#708090",
-        "fill-opacity": 0.25
+        "marker-symbol": "building"
       }
     }
   ]
@@ -177,10 +179,12 @@ backend-ready the moment the 3DGS raycast swaps pixels for `[lon, lat]`.
 | `class` / `class_id` | TRIFFID class name / index |
 | `frame_index` / `timestamp_s` | Where in the video this emission happened |
 | `coordinate_space` | Always `"pixel"` until the 3DGS raycast replaces coordinates |
-| `marker-*`, `stroke*`, `fill*` | SimpleStyle props, identical scheme to the UGV `geojson_bridge` output |
+| `classes_txt_geometry` | The original `classes.txt` classification (`Point`/`Line`/`Polygon`) — informational only, kept for traceability of *why* this detection got N points; does **not** describe `geometry.type` |
+| `marker-*` | SimpleStyle marker styling, identical scheme to the UGV `geojson_bridge` output |
 
-Geometry types follow `classes.txt`: `Point` → Point (1 position), `Line` →
-LineString (4 positions), `Polygon` → Polygon (closed ring).
+`geometry.type` is `Point` for single-sample classes, `MultiPoint` for
+everything else — the point count still follows `classes.txt` (see table
+above), it's just never packaged as an outline.
 
 ## CLI Reference
 

@@ -207,30 +207,39 @@ class TestPixelFeatureBuilding:
         assert props['category'] == 'person'
         assert props['source'] == 'uav'
         assert props['coordinate_space'] == 'pixel'
+        assert props['classes_txt_geometry'] == 'Point'
         assert 'marker-color' in props
         assert 'stroke' not in props
         assert 'fill' not in props
 
-    def test_line_feature(self):
+    def test_line_class_is_multipoint_unclosed(self):
+        # 'Line' classes just get more sample points, not a LineString shape.
         points = [[0.0, 0.0], [100.0, 0.0], [100.0, 5.0], [0.0, 5.0]]
         feat = _detection_to_pixel_feature(_det('Line', points, 20, 'wall'), 0, 0.0)
-        assert feat['geometry']['type'] == 'LineString'
-        assert feat['geometry']['coordinates'] == points
-        assert 'stroke' in feat['properties']
+        assert feat['geometry'] == {'type': 'MultiPoint', 'coordinates': points}
+        assert feat['properties']['classes_txt_geometry'] == 'Line'
+        assert 'stroke' not in feat['properties']
         assert 'fill' not in feat['properties']
 
-    def test_polygon_ring_is_closed(self):
+    def test_polygon_class_is_multipoint_unclosed(self):
+        # 'Polygon' classes are a bag of sample points too — no closed ring,
+        # no implied outline; each point is raycast independently.
         points = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]
         feat = _detection_to_pixel_feature(
             _det('Polygon', points, 14, 'building'), 0, 0.0,
         )
-        assert feat['geometry']['type'] == 'Polygon'
-        ring = feat['geometry']['coordinates'][0]
-        # Closed linear ring: first == last, all original points retained.
-        assert ring[0] == ring[-1]
-        assert len(ring) == len(points) + 1
-        assert 'stroke' in feat['properties']
-        assert 'fill' in feat['properties']
+        assert feat['geometry'] == {'type': 'MultiPoint', 'coordinates': points}
+        assert feat['properties']['classes_txt_geometry'] == 'Polygon'
+        assert 'stroke' not in feat['properties']
+        assert 'fill' not in feat['properties']
+
+    def test_large_area_point_count_preserved(self):
+        # Large-area classes still get 8-12 sample points (density control);
+        # they just aren't packaged as a closed shape.
+        points = [[float(i), float(i)] for i in range(10)]
+        feat = _detection_to_pixel_feature(_det('Polygon', points, 22, 'road'), 0, 0.0)
+        assert feat['geometry']['type'] == 'MultiPoint'
+        assert len(feat['geometry']['coordinates']) == 10
 
     def test_feature_serialisable(self):
         feat = _detection_to_pixel_feature(

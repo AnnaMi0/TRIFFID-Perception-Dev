@@ -39,11 +39,16 @@ planned live-video ingestion path.
 
 - Output renamed `<stem>_detections.json` → `<stem>_detections.geojson`; the
   nested `frames[]` schema is replaced by an RFC-7946 FeatureCollection with
-  one Feature per emitted detection (geometry per `classes.txt`: Point /
-  LineString / Polygon with **closed rings**, a TELESTO requirement) and a
-  top-level `metadata` foreign member carrying the run parameters.
-- Feature properties mirror the UGV `geojson_bridge` schema (SimpleStyle
-  props, `category`, `source: "uav"`) plus `frame_index`, `timestamp_s`,
+  one Feature per emitted detection and a top-level `metadata` foreign member
+  carrying the run parameters.
+- Geometry is `Point` (1 sample) or `MultiPoint` (several independent
+  samples — 4, or 8–12 for large-area classes; count decided by
+  `classes.txt`) — **never** a closed `Polygon`/`LineString` outline. These
+  are raw pixel points for independent per-point 3DGS raycasting, not a
+  detection boundary; the original `classes.txt` classification is kept
+  as an informational `classes_txt_geometry` property.
+- Feature properties mirror the UGV `geojson_bridge` schema (`category`,
+  `source: "uav"`, `marker-*`) plus `frame_index`, `timestamp_s`,
   `class_id` and `coordinate_space: "pixel"`.
 - Defaults folded: `--model best.pt` (was `yolo11n-seg.pt` vs the runner's
   `/app/best.pt`), `--confidence 0.5` (was 0.35 + a runner override hack).
