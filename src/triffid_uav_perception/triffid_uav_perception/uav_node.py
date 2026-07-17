@@ -1,58 +1,42 @@
 """
 TRIFFID UAV Perception Node
 =============================
-Standalone pipeline (no ROS2) that processes DJI drone images:
+Standalone pipeline (no ROS2) that processes drone video:
 
-  1. Load image + extract embedded XMP metadata
-  2. Run YOLO segmentation model on the RGB frame
-  3. For each detection: project mask/bbox → ground GPS via gimbal geometry
-  4. Build GeoJSON FeatureCollection (same schema as UGV output)
-  5. Publish to MQTT broker
+  1. Read frames from a video file (offline recording; a live FUTURISED
+     API stream will plug in here later — see api_client.py)
+  2. Run the YOLO-seg model with persistent ByteTrack IDs across frames
+  3. Reduce each detection to a few boundary pixel points, decided by its
+     classes.txt geometry type (Point / Line / Polygon)
+  4. Save one GeoJSON FeatureCollection per video, in PIXEL coordinates —
+     a downstream consumer raycasts those pixels against a 3D Gaussian
+     Splatting reconstruction to recover real-world coordinates
+  5. Optionally (--post-telesto, off by default) upload the collection to
+     the TELESTO backend — only meaningful once coordinates are geographic
 
 Usage:
-  # Process a single image:
-  python -m triffid_uav_perception.uav_node --image photo.jpg
-
-  # Watch a directory for new images:
-  python -m triffid_uav_perception.uav_node --watch /path/to/images/
-
-  # Process all images in a directory (batch):
-  python -m triffid_uav_perception.uav_node --batch /path/to/images/
+  python -m triffid_uav_perception.uav_node video.mp4
+  python -m triffid_uav_perception.uav_node video.mp4 \\
+      --model best.pt --stride 5 --sample-seconds 1.0 --output ./samples
 """
 
 import argparse
 import json
 import logging
 import os
-import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 import cv2
 import numpy as np
 
-from triffid_uav_perception.metadata import DJIMetadata, extract_metadata
-from triffid_uav_perception.geo import (
-    CameraIntrinsics,
-    get_intrinsics,
-    project_mask_to_ground,
-    project_bbox_to_ground,
-    estimate_object_height,
-)
-from triffid_uav_perception.api_client import FuturisedClient
-
 try:
     from ultralytics import YOLO
     _HAS_YOLO = True
 except ImportError:
     _HAS_YOLO = False
-
-try:
-    import paho.mqtt.client as paho_mqtt
-    _HAS_PAHO = True
-except ImportError:
-    _HAS_PAHO = False
 
 log = logging.getLogger('triffid_uav')
 
@@ -154,31 +138,19 @@ _CLASS_SYMBOLS = {
     'water': 'water', 'animal': 'dog-park',
 }
 
-# Person classes get Point geometry (small, mobile targets)
-_POINT_CLASSES = frozenset([
-    'first responder', 'citizen', 'military personnel',
-])
 
-# Linear structures get LineString
-_LINE_CLASSES = frozenset([
-    'fence',
-])
-
-
-# ── Video-mode geometry mapping (single source of truth: classes.txt) ──
+# ── Geometry mapping (single source of truth: classes.txt) ───────────
 #
-# Used ONLY by the video path (process_video / _track_frame). Each class id
-# maps to the "GeoJSON Type" agreed in classes.txt, which decides how many
-# boundary pixel points we emit per detection for downstream 3DGS raycasting:
+# Each class id maps to the "GeoJSON Type" agreed in classes.txt, which
+# decides how many boundary pixel points we emit per detection for
+# downstream 3DGS raycasting:
 #   Point   → 1 point  (centroid)
 #   Line    → 4 points (min-area-rect corners — keeps the structure's height,
 #                       not just its ground line)
 #   Polygon → 4 points (min-area-rect corners), or a simplified 8–12 pt
 #             contour for the large/irregular area classes below.
-# This is intentionally separate from the image-mode GeoJSON rules
-# (_geometry_type_for_class etc.) so the GeoJSON tests stay untouched;
-# aligning the two is future work. Transcribed from classes.txt — edit there
-# and mirror here when the mapping changes.
+# Transcribed from classes.txt; TestClassesTxtConsistency in the unit suite
+# asserts this table matches the file, so drift fails CI-style.
 _GEOMETRY_TYPE_BY_ID = {
     0: 'Polygon',   # Water
     1: 'Line',      # Fence
@@ -257,13 +229,6 @@ _LARGE_AREA_CLASS_IDS = {
     28,  # Dry grass
     32,  # Mud
     44,  # Burnt grass
-}
-
-# How many points each geometry type yields (legend for output metadata).
-_POINTS_PER_GEOMETRY = {
-    'Point': 1,
-    'Line': 4,
-    'Polygon': '4 (compact) or 8–12 (large-area classes)',
 }
 
 
@@ -354,138 +319,146 @@ def _boundary_points(contour_xy, geometry_type: str, class_id: int,
     return _round(box)
 
 
-class UAVPipeline:
-    """Main UAV perception pipeline.
+def _detection_to_pixel_feature(det: dict, frame_index: int,
+                                timestamp_s: float) -> dict:
+    """Convert one tracked detection into a pixel-space GeoJSON Feature.
 
-    Processes images one at a time: extract metadata, run YOLO, project
-    to ground GPS, build GeoJSON, publish to MQTT.
+    Geometry follows the classes.txt mapping: ``Point`` → Point,
+    ``Line`` → LineString, ``Polygon`` → Polygon with a **closed** ring
+    (first position repeated last — a TELESTO backend requirement).
+    Coordinates are ``[x, y]`` pixels in the original frame resolution;
+    a downstream 3DGS raycast turns them into geographic coordinates.
+
+    Properties mirror the UGV geojson_bridge feature schema so both
+    platforms render consistently on the TELESTO map.
     """
+    label = det['label']
+    points = det['points']
+    geom_type = det['geometry_type']
+
+    if geom_type == 'Point':
+        geometry = {"type": "Point", "coordinates": points[0]}
+    elif geom_type == 'Line':
+        geometry = {"type": "LineString", "coordinates": points}
+    else:
+        geometry = {"type": "Polygon", "coordinates": [points + [points[0]]]}
+
+    track_id = str(det['id'])
+    feature = {
+        "type": "Feature",
+        "id": track_id,
+        "geometry": geometry,
+        "properties": {
+            "class": label,
+            "class_id": det['class_id'],
+            "id": track_id,
+            "confidence": det['confidence'],
+            "frame_index": frame_index,
+            "timestamp_s": timestamp_s,
+            "category": _CLASS_CATEGORIES.get(label, 'unknown'),
+            "detection_type": "seg",
+            "source": "uav",
+            "coordinate_space": "pixel",
+            "marker-color": _CLASS_COLORS.get(label, '#808080'),
+            "marker-size": "medium",
+            "marker-symbol": _CLASS_SYMBOLS.get(label, 'marker'),
+        },
+    }
+
+    # SimpleStyle extras for Polygon and LineString
+    props = feature["properties"]
+    if geometry['type'] in ('Polygon', 'LineString'):
+        props["stroke"] = props["marker-color"]
+        props["stroke-width"] = 2
+        props["stroke-opacity"] = 1.0
+    if geometry['type'] == 'Polygon':
+        props["fill"] = props["marker-color"]
+        props["fill-opacity"] = 0.25
+
+    return feature
+
+
+def _build_feature_collection(features: list, metadata: dict) -> dict:
+    """Assemble the output FeatureCollection.
+
+    ``metadata`` is attached as a top-level foreign member (permitted by
+    RFC 7946 §6.1) so per-video context travels with the features without
+    colliding with per-feature ``properties``.
+    """
+    return {
+        "type": "FeatureCollection",
+        "metadata": metadata,
+        "features": features,
+    }
+
+
+def _write_geojson(collection: dict, video_path: str,
+                   output_dir: Optional[str]) -> Path:
+    """Write the collection as ``<video-stem>_detections.geojson``.
+
+    ``output_dir=None`` writes next to the input video.
+    """
+    out = Path(output_dir) if output_dir else Path(video_path).parent
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f'{Path(video_path).stem}_detections.geojson'
+    path.write_text(json.dumps(collection, indent=2))
+    return path
+
+
+def _parse_class_filter(spec: Optional[str]) -> Optional[set]:
+    """Parse a comma-separated allowlist of class ids and/or labels."""
+    if not spec:
+        return None
+    class_filter = set()
+    for tok in spec.split(','):
+        tok = tok.strip()
+        if not tok:
+            continue
+        class_filter.add(int(tok) if tok.isdigit() else tok.lower())
+    return class_filter or None
+
+
+def _open_video(video_path: str):
+    """Open a video and return ``(cap, fps, width, height, total_frames)``.
+
+    Returns ``None`` when the file cannot be opened. Falls back to 30 fps
+    when the container reports no frame rate (timestamps stay usable).
+    """
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        log.error(f'Failed to open video: {video_path}')
+        return None
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+    if fps <= 0:
+        log.warning('Video FPS unavailable; assuming 30.0 for timestamps.')
+        fps = 30.0
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    return cap, fps, width, height, total
+
+
+class UAVPipeline:
+    """UAV perception pipeline: video in, pixel-space GeoJSON out."""
 
     def __init__(
         self,
-        model_path: str = 'yolo11n-seg.pt',
-        confidence: float = 0.35,
-        mqtt_host: str = 'localhost',
-        mqtt_port: int = 1883,
-        mqtt_topic: str = 'triffid/uav/geojson',
-        intrinsics: Optional[CameraIntrinsics] = None,
+        model_path: str = 'best.pt',
+        confidence: float = 0.5,
         yolo_imgsz: int = 1280,
-        enable_mqtt: bool = True,
     ):
         self.conf_thresh = confidence
-        self.mqtt_topic = mqtt_topic
-        self.intrinsics_override = intrinsics
         self.yolo_imgsz = yolo_imgsz
-        self._next_id = 1
 
-        # Load YOLO model
-        if _HAS_YOLO:
-            log.info(f'Loading YOLO model: {model_path}')
-            self.model = YOLO(model_path)
-            log.info('Model loaded.')
-        else:
-            self.model = None
-            log.error(
-                'ultralytics not installed — no detections will be produced. '
+        if not _HAS_YOLO:
+            raise RuntimeError(
+                'ultralytics is required for the UAV pipeline — '
                 'pip install ultralytics'
             )
-
-        # MQTT client
-        self._mqtt = None
-        if not enable_mqtt:
-            # Video mode and other offline workflows don't publish to MQTT.
-            log.info('MQTT disabled (offline mode).')
-        elif _HAS_PAHO:
-            try:
-                self._mqtt = paho_mqtt.Client(
-                    paho_mqtt.CallbackAPIVersion.VERSION2,
-                    client_id='uav_perception',
-                    protocol=paho_mqtt.MQTTv311,
-                )
-                self._mqtt.connect(mqtt_host, mqtt_port)
-                self._mqtt.loop_start()
-                log.info(f'MQTT connected: {mqtt_host}:{mqtt_port} → {mqtt_topic}')
-            except Exception as e:
-                log.warning(f'MQTT connect failed: {e}')
-                self._mqtt = None
-        else:
-            log.warning('paho-mqtt not installed — MQTT disabled.')
-
-    def process_image(self, image_path: str) -> Optional[dict]:
-        """Process a single image through the full pipeline.
-
-        Returns the GeoJSON FeatureCollection dict, or None on failure.
-        """
-        image_path = str(image_path)
-        log.info(f'Processing: {image_path}')
-
-        # Step 1: Extract metadata
-        try:
-            meta = extract_metadata(image_path)
-        except ValueError as e:
-            log.warning(f'Metadata extraction failed: {e}')
-            return None
-
-        # Validate RTK quality
-        if meta.rtk_flag < 16:
-            log.warning(
-                f'Poor GPS quality (rtk_flag={meta.rtk_flag}), '
-                f'proceeding with caution'
-            )
-
-        log.info(
-            f'  Drone: ({meta.lat:.7f}, {meta.lon:.7f}) alt={meta.abs_alt:.1f}m '
-            f'gimbal=({meta.gimbal_yaw:.1f}°, {meta.gimbal_pitch:.1f}°) '
-            f'LRF={"OK" if meta.lrf_valid else "N/A"}'
-        )
-
-        # Step 2: Load image and run YOLO
-        cv_image = cv2.imread(image_path)
-        if cv_image is None:
-            log.error(f'Failed to read image: {image_path}')
-            return None
-
-        h, w = cv_image.shape[:2]
-        intrinsics = get_intrinsics(w, h, self.intrinsics_override)
-        detections = self._detect(cv_image)
-
-        if not detections:
-            log.info('  No detections.')
-            return None
-
-        log.info(f'  {len(detections)} detections found.')
-
-        # Step 3: Project each detection to ground GPS
-        features = []
-        for det in detections:
-            feature = self._detection_to_feature(det, meta, intrinsics)
-            if feature is not None:
-                features.append(feature)
-
-        if not features:
-            log.info('  No features could be geo-projected.')
-            return None
-
-        # Step 4: Build GeoJSON
-        geojson = {
-            "type": "FeatureCollection",
-            "features": features,
-        }
-
-        # Step 5: Publish to MQTT
-        self._publish_mqtt(geojson)
-
-        log.info(f'  Published {len(features)} features to MQTT.')
-        return geojson
-
-    # ── Video mode (pixel-space output for 3DGS raycasting) ──────────
-    #
-    # Unlike process_image (which geo-projects detections to WGS-84 GPS via
-    # DJI XMP metadata), video mode is metadata-free. It runs YOLO with
-    # persistent ByteTrack IDs across frames and emits *pixel-level*
-    # coordinates only. A downstream consumer raycasts those pixels against
-    # a 3D Gaussian Splatting reconstruction to recover real-world
-    # coordinates — so no gimbal/GPS geometry is needed here.
+        log.info(f'Loading YOLO model: {model_path}')
+        self.model = YOLO(model_path)
+        log.info('Model loaded.')
 
     def process_video(
         self,
@@ -495,64 +468,50 @@ class UAVPipeline:
         tracker: str = 'bytetrack.yaml',
         sample_seconds: float = 1.0,
         classes: Optional[set] = None,
-        detail: str = 'boundary',
     ) -> Optional[dict]:
-        """Run detection + tracking over a video, emit pixel-space JSON.
+        """Run detection + tracking over a video, emit pixel-space GeoJSON.
 
         For every ``stride``-th frame, runs the YOLO-seg model with
         persistent track IDs. Each detection is reduced to a few boundary
-        pixel points (``detail='boundary'``) decided by its ``classes.txt``
-        geometry type, in the *original* frame resolution (origin = top-left).
+        pixel points decided by its ``classes.txt`` geometry type, in the
+        *original* frame resolution (origin = top-left), and becomes one
+        GeoJSON Feature.
 
         To keep the output small, emission is **deduplicated per track**: a
         given track id is written at most once every ``sample_seconds``.
-        Tracking still runs on every ``stride`` frame so ids stay stable; only
-        the writing is throttled. Only frames with ≥1 emitted detection are
-        written.
+        Tracking still runs on every ``stride`` frame so ids stay stable;
+        only the writing is throttled.
 
         Parameters
         ----------
         video_path : str
             Path to the input video file.
         output_path : str, optional
-            Directory to write ``<video-stem>_detections.json`` into.
+            Directory to write ``<video-stem>_detections.geojson`` into
+            (None = don't write, just return the collection).
         stride : int
             Process every Nth frame (1 = every frame).
         tracker : str
             Ultralytics tracker config (``bytetrack.yaml`` or
             ``botsort.yaml``).
         sample_seconds : float
-            Minimum seconds between successive emissions of the same track id
-            (0 = emit on every processed frame).
+            Minimum seconds between successive emissions of the same track
+            id (0 = emit on every processed frame).
         classes : set of int/str, optional
-            Allowlist of class ids and/or labels to keep (None = all classes).
-        detail : str
-            ``'boundary'`` (geometry-aware points) or ``'full'`` (legacy
-            centroid + full mask polygon).
+            Allowlist of class ids and/or labels to keep (None = all).
 
-        Returns the result dict, or None on failure.
+        Returns the FeatureCollection dict, or None on failure.
         """
         video_path = str(video_path)
-        if self.model is None:
-            log.error('No YOLO model loaded — cannot process video.')
-            return None
         if stride < 1:
             stride = 1
         if sample_seconds < 0:
             sample_seconds = 0.0
 
-        cap = cv2.VideoCapture(video_path)
-        if not cap.isOpened():
-            log.error(f'Failed to open video: {video_path}')
+        opened = _open_video(video_path)
+        if opened is None:
             return None
-
-        fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
-        if fps <= 0:
-            log.warning('Video FPS unavailable; assuming 30.0 for timestamps.')
-            fps = 30.0
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap, fps, width, height, total = opened
 
         log.info(
             f'Video: {video_path} — {width}x{height} @ {fps:.3f} fps, '
@@ -566,10 +525,9 @@ class UAVPipeline:
         except Exception:
             pass
 
-        frames_out = []
+        features = []
         frame_idx = 0
         processed = 0
-        total_dets = 0
         last_emit = {}          # track_id -> timestamp_s of last written record
         t_start = time.time()
 
@@ -579,11 +537,10 @@ class UAVPipeline:
                 break
 
             if frame_idx % stride == 0:
-                detections = self._track_frame(frame, tracker, detail=detail)
+                detections = self._track_frame(frame, tracker)
                 processed += 1
 
                 timestamp_s = round(frame_idx / fps, 3)
-                due = []
                 for det in detections:
                     if classes is not None and not (
                         det['class_id'] in classes or det['label'] in classes
@@ -594,24 +551,18 @@ class UAVPipeline:
                     # New track, untracked (-1), or enough time elapsed → emit.
                     if (sample_seconds <= 0 or tid < 0 or last is None
                             or timestamp_s - last >= sample_seconds):
-                        due.append(det)
+                        features.append(_detection_to_pixel_feature(
+                            det, frame_idx, timestamp_s,
+                        ))
                         if tid >= 0:
                             last_emit[tid] = timestamp_s
-
-                if due:
-                    total_dets += len(due)
-                    frames_out.append({
-                        'frame_index': frame_idx,
-                        'timestamp_s': timestamp_s,
-                        'detections': due,
-                    })
 
                 if processed % 100 == 0:
                     elapsed = time.time() - t_start
                     rate = processed / elapsed if elapsed > 0 else 0.0
                     log.info(
                         f'  frame {frame_idx}/{total} '
-                        f'({processed} processed, {total_dets} detections, '
+                        f'({processed} processed, {len(features)} detections, '
                         f'{rate:.1f} proc-fps)'
                     )
 
@@ -619,7 +570,7 @@ class UAVPipeline:
 
         cap.release()
 
-        result = {
+        metadata = {
             'video': os.path.basename(video_path),
             'model': getattr(self.model, 'ckpt_path', None) or 'unknown',
             'fps': round(fps, 3),
@@ -630,57 +581,44 @@ class UAVPipeline:
             'tracker': tracker,
             'confidence': self.conf_thresh,
             'sample_seconds': sample_seconds,
-            'detail': detail,
             'classes': (
                 sorted(str(c) for c in classes) if classes is not None
                 else 'all'
             ),
             'geometry_source': 'classes.txt',
-            'points_per_geometry': _POINTS_PER_GEOMETRY,
             'processed_frames': processed,
-            'frames_with_detections': len(frames_out),
-            'total_detections': total_dets,
+            'total_detections': len(features),
             'coordinate_space': (
                 'pixels in original frame resolution, origin top-left '
                 '(x = column, y = row)'
             ),
-            'frames': frames_out,
+            'generated_at': datetime.now(timezone.utc).isoformat(
+                timespec='seconds',
+            ),
         }
+        collection = _build_feature_collection(features, metadata)
 
         elapsed = time.time() - t_start
         log.info(
             f'Done: {processed} frames processed in {elapsed:.1f}s, '
-            f'{len(frames_out)} frames with detections, '
-            f'{total_dets} total detections.'
+            f'{len(features)} detections emitted.'
         )
 
         if output_path:
-            out = Path(output_path)
-            out.mkdir(parents=True, exist_ok=True)
-            stem = Path(video_path).stem
-            json_path = out / f'{stem}_detections.json'
-            json_path.write_text(json.dumps(result, indent=2))
-            log.info(f'Saved detections JSON: {json_path}')
+            path = _write_geojson(collection, video_path, output_path)
+            log.info(f'Saved GeoJSON: {path}')
 
-        return result
+        return collection
 
-    def _track_frame(self, frame: np.ndarray, tracker: str,
-                     detail: str = 'boundary') -> list:
+    def _track_frame(self, frame: np.ndarray, tracker: str) -> list:
         """Run tracked YOLO-seg on one frame, return pixel-space detections.
 
         Every detection carries the persistent track ``id``, class
-        ``label``/``class_id``, ``confidence``, and ``bbox`` ([x1,y1,x2,y2]).
-        The geometry payload depends on ``detail``:
-
-        ``'boundary'`` (default)
-            A ``geometry_type`` (from ``classes.txt`` via
-            ``_GEOMETRY_TYPE_BY_ID``) and a short ``points`` list — Point→1,
-            Line→4, Polygon→4 (or 8–12 for large-area classes) — ready for
-            downstream 3DGS raycasting.
-        ``'full'``
-            The legacy v2.3 record: a ``centroid`` ([cx,cy]) and the full
-            ``mask_polygon`` (list of [x,y] contour points, or null when the
-            model produced no mask).
+        ``label``/``class_id``, ``confidence``, ``bbox`` ([x1,y1,x2,y2]),
+        a ``geometry_type`` (from ``classes.txt`` via
+        ``_GEOMETRY_TYPE_BY_ID``) and a short ``points`` list — Point→1,
+        Line→4, Polygon→4 (or 8–12 for large-area classes) — ready for
+        downstream 3DGS raycasting.
         """
         results = self.model.track(
             frame,
@@ -715,393 +653,59 @@ class UAVPipeline:
                     if pts is not None and len(pts) >= 3:
                         contour = pts
 
-                det = {
+                geom = _GEOMETRY_TYPE_BY_ID.get(cls_id, 'Polygon')
+                detections.append({
                     'id': track_id,
                     'label': TARGET_CLASSES[cls_id],
                     'class_id': cls_id,
                     'confidence': round(float(boxes.conf[i]), 4),
                     'bbox': bbox,
-                }
-
-                if detail == 'full':
-                    polygon = None
-                    centroid = [round((x1 + x2) / 2.0, 1),
-                                round((y1 + y2) / 2.0, 1)]
-                    if contour is not None:
-                        polygon = [[round(float(px), 1), round(float(py), 1)]
-                                   for px, py in contour]
-                        # Mask centroid (mean of contour points) — more
-                        # representative than the bbox centre.
-                        arr = np.asarray(contour, dtype=np.float64)
-                        centroid = [round(float(arr[:, 0].mean()), 1),
-                                    round(float(arr[:, 1].mean()), 1)]
-                    det['centroid'] = centroid
-                    det['mask_polygon'] = polygon
-                else:
-                    geom = _GEOMETRY_TYPE_BY_ID.get(cls_id, 'Polygon')
-                    det['geometry_type'] = geom
-                    det['points'] = _boundary_points(
-                        contour, geom, cls_id, bbox=bbox,
-                    )
-
-                detections.append(det)
-
-        return detections
-
-    def _detect(self, cv_image: np.ndarray) -> list:
-        """Run YOLO segmentation on an image."""
-        if self.model is None:
-            return []
-
-        results = self.model(
-            cv_image, conf=self.conf_thresh, imgsz=self.yolo_imgsz, verbose=False,
-        )
-        detections = []
-        for r in results:
-            masks_data = r.masks
-            for i, box in enumerate(r.boxes):
-                cls_id = int(box.cls[0])
-                if cls_id not in TARGET_CLASSES:
-                    continue
-
-                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
-
-                mask = None
-                if masks_data is not None and i < len(masks_data.data):
-                    mask = masks_data.data[i].cpu().numpy().astype(bool)
-                    h, w = cv_image.shape[:2]
-                    if mask.shape != (h, w):
-                        mask = cv2.resize(
-                            mask.astype(np.uint8), (w, h),
-                            interpolation=cv2.INTER_NEAREST,
-                        ).astype(bool)
-
-                detections.append({
-                    'bbox': (float(x1), float(y1), float(x2), float(y2)),
-                    'class_id': cls_id,
-                    'class_name': TARGET_CLASSES[cls_id],
-                    'confidence': float(box.conf[0]),
-                    'mask': mask,
+                    'geometry_type': geom,
+                    'points': _boundary_points(contour, geom, cls_id, bbox=bbox),
                 })
 
         return detections
 
-    def _detection_to_feature(
-        self,
-        det: dict,
-        meta: DJIMetadata,
-        intrinsics: CameraIntrinsics,
-    ) -> Optional[dict]:
-        """Convert a single detection to a GeoJSON Feature."""
-        class_name = det['class_name']
-        geom_type = self._geometry_type_for_class(class_name)
-        mask = det.get('mask')
-
-        # Try mask-based projection first, fall back to bbox
-        if mask is not None:
-            result = project_mask_to_ground(mask, meta, intrinsics)
-        else:
-            result = None
-
-        if result is None:
-            x1, y1, x2, y2 = det['bbox']
-            result = project_bbox_to_ground(x1, y1, x2, y2, meta, intrinsics)
-
-        if result is None:
-            return None
-
-        ring, (centre_lon, centre_lat, centre_alt) = result
-
-        # Estimate object height
-        height_m = 0.0
-        if mask is not None:
-            height_m = estimate_object_height(mask, meta, intrinsics)
-
-        # Build geometry based on class type
-        if geom_type == 'Point':
-            geometry = {
-                "type": "Point",
-                "coordinates": [centre_lon, centre_lat],
-            }
-        elif geom_type == 'LineString':
-            # Use first and last ring points as the line endpoints
-            if len(ring) >= 3:
-                mid = len(ring) // 2
-                geometry = {
-                    "type": "LineString",
-                    "coordinates": [ring[0], ring[mid]],
-                }
-            else:
-                geometry = {
-                    "type": "Point",
-                    "coordinates": [centre_lon, centre_lat],
-                }
-        else:
-            geometry = {
-                "type": "Polygon",
-                "coordinates": [ring],
-            }
-
-        track_id = str(self._next_id)
-        self._next_id += 1
-
-        feature = {
-            "type": "Feature",
-            "id": track_id,
-            "geometry": geometry,
-            "properties": {
-                "class": class_name,
-                "id": track_id,
-                "confidence": round(det['confidence'], 4),
-                "category": _CLASS_CATEGORIES.get(class_name, 'unknown'),
-                "detection_type": "seg",
-                "source": "uav",
-                "local_frame": False,
-                "altitude_m": round(centre_alt, 2),
-                "height_m": round(height_m, 2),
-                "marker-color": _CLASS_COLORS.get(class_name, '#808080'),
-                "marker-size": "medium",
-                "marker-symbol": _CLASS_SYMBOLS.get(class_name, 'marker'),
-            },
-        }
-
-        # SimpleStyle extras for Polygon and LineString
-        if geometry['type'] == 'Polygon':
-            feature["properties"]["stroke"] = feature["properties"]["marker-color"]
-            feature["properties"]["stroke-width"] = 2
-            feature["properties"]["stroke-opacity"] = 1.0
-            feature["properties"]["fill"] = feature["properties"]["marker-color"]
-            feature["properties"]["fill-opacity"] = 0.25
-        elif geometry['type'] == 'LineString':
-            feature["properties"]["stroke"] = feature["properties"]["marker-color"]
-            feature["properties"]["stroke-width"] = 2
-            feature["properties"]["stroke-opacity"] = 1.0
-
-        return feature
-
-    def _publish_mqtt(self, geojson: dict):
-        """Publish GeoJSON to MQTT broker."""
-        if self._mqtt is None:
-            return
-        try:
-            self._mqtt.publish(
-                self.mqtt_topic,
-                json.dumps(geojson),
-                qos=0,
-            )
-        except Exception as e:
-            log.warning(f'MQTT publish failed: {e}')
-
-    def shutdown(self):
-        """Clean up MQTT connection."""
-        if self._mqtt is not None:
-            self._mqtt.loop_stop()
-            self._mqtt.disconnect()
-
-    @staticmethod
-    def _geometry_type_for_class(class_name: str) -> str:
-        if class_name in _POINT_CLASSES:
-            return 'Point'
-        if class_name in _LINE_CLASSES:
-            return 'LineString'
-        return 'Polygon'
-
-
-def _process_batch(pipeline: UAVPipeline, image_dir: str,
-                   output_dir: Optional[str] = None):
-    """Process all images in a directory."""
-    img_dir = Path(image_dir)
-    extensions = {'.jpg', '.jpeg', '.tif', '.tiff', '.png', '.dng'}
-    images = sorted(
-        p for p in img_dir.iterdir()
-        if p.suffix.lower() in extensions
-    )
-
-    if not images:
-        log.warning(f'No images found in {image_dir}')
-        return
-
-    log.info(f'Found {len(images)} images in {image_dir}')
-    all_features = []
-
-    for img_path in images:
-        geojson = pipeline.process_image(str(img_path))
-        if geojson is not None:
-            all_features.extend(geojson['features'])
-
-    # Save merged output
-    if output_dir and all_features:
-        out = Path(output_dir)
-        out.mkdir(parents=True, exist_ok=True)
-        merged = {"type": "FeatureCollection", "features": all_features}
-        merged_path = out / 'geojson_merged.json'
-        merged_path.write_text(json.dumps(merged, indent=2))
-        log.info(f'Saved merged GeoJSON: {merged_path} ({len(all_features)} features)')
-
-
-def _watch_directory(pipeline: UAVPipeline, watch_dir: str,
-                     poll_interval: float = 2.0):
-    """Watch a directory for new images and process them as they appear."""
-    img_dir = Path(watch_dir)
-    extensions = {'.jpg', '.jpeg', '.tif', '.tiff', '.png', '.dng'}
-    processed = set()
-
-    log.info(f'Watching {watch_dir} for new images (poll every {poll_interval}s)...')
-
-    while True:
-        try:
-            current = set(
-                p for p in img_dir.iterdir()
-                if p.suffix.lower() in extensions
-            )
-            new_files = sorted(current - processed)
-            for img_path in new_files:
-                # Small delay to ensure file is fully written
-                time.sleep(0.5)
-                pipeline.process_image(str(img_path))
-                processed.add(img_path)
-
-            time.sleep(poll_interval)
-        except KeyboardInterrupt:
-            break
-
-    log.info('Watch stopped.')
-
-
-def _poll_api(pipeline: UAVPipeline, client: FuturisedClient,
-              poll_interval: float = 10.0, camera: str = 'Wide',
-              output_dir: Optional[str] = None):
-    """Poll the FUTURISED API for new images and process them.
-
-    Checks for new image uploads at ``poll_interval`` seconds.
-    Downloads new images, processes them through the pipeline, and
-    optionally saves merged GeoJSON output.
-
-    Parameters
-    ----------
-    pipeline : UAVPipeline
-        The perception pipeline instance.
-    client : FuturisedClient
-        Configured API client.
-    poll_interval : float
-        Seconds between API polls.
-    camera : str
-        Camera filter (e.g. 'Wide'). Empty string for all cameras.
-    output_dir : str, optional
-        Directory to save merged GeoJSON output.
-    """
-    log.info(
-        f'Polling FUTURISED API every {poll_interval}s '
-        f'(camera={camera or "all"}) ...'
-    )
-    all_features = []
-
-    while True:
-        try:
-            new_images = client.poll_new_images(camera_filter=camera)
-            for img_path in new_images:
-                geojson = pipeline.process_image(str(img_path))
-                if geojson is not None:
-                    all_features.extend(geojson['features'])
-
-            time.sleep(poll_interval)
-        except KeyboardInterrupt:
-            break
-
-    # Save merged output
-    if output_dir and all_features:
-        out = Path(output_dir)
-        out.mkdir(parents=True, exist_ok=True)
-        merged = {"type": "FeatureCollection", "features": all_features}
-        merged_path = out / 'geojson_merged.json'
-        merged_path.write_text(json.dumps(merged, indent=2))
-        log.info(f'Saved merged GeoJSON: {merged_path} ({len(all_features)} features)')
-
-    log.info('API polling stopped.')
-
 
 def main():
     parser = argparse.ArgumentParser(
-        description='TRIFFID UAV Perception Pipeline',
+        description='TRIFFID UAV Perception Pipeline — video in, '
+                    'pixel-space GeoJSON out (for 3DGS raycasting)',
     )
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument('--image', type=str, help='Process a single image')
-    mode.add_argument('--batch', type=str, help='Process all images in directory')
-    mode.add_argument('--watch', type=str, help='Watch directory for new images')
-    mode.add_argument('--video', type=str,
-                      help='Process a video file → pixel-space detections '
-                           'JSON (metadata-free, for 3DGS raycasting)')
-    mode.add_argument('--poll-api', action='store_true',
-                      help='Poll FUTURISED API for new drone images')
+    parser.add_argument('video', type=str, help='Input video file')
 
-    parser.add_argument('--model', type=str, default='yolo11n-seg.pt',
-                        help='YOLO model path (default: yolo11n-seg.pt)')
-    parser.add_argument('--confidence', type=float, default=0.35,
-                        help='Detection confidence threshold (default: 0.35)')
-    parser.add_argument('--mqtt-host', type=str, default='localhost')
-    parser.add_argument('--mqtt-port', type=int, default=1883)
-    parser.add_argument('--mqtt-topic', type=str, default='triffid/uav/geojson')
+    parser.add_argument('--model', type=str, default='best.pt',
+                        help='YOLO model path (default: best.pt)')
+    parser.add_argument('--confidence', type=float, default=0.5,
+                        help='Detection confidence threshold (default: 0.5)')
     parser.add_argument('--imgsz', type=int, default=1280,
                         help='YOLO input size (default: 1280)')
+    parser.add_argument('--stride', type=int, default=5,
+                        help='Process every Nth video frame (default: 5)')
+    parser.add_argument('--tracker', type=str, default='bytetrack.yaml',
+                        help='Ultralytics tracker config: bytetrack.yaml '
+                             'or botsort.yaml (default: bytetrack.yaml)')
+    parser.add_argument('--sample-seconds', type=float, default=1.0,
+                        help='Min seconds between emissions of the same '
+                             'track id; 0 = every processed frame '
+                             '(default: 1.0)')
+    parser.add_argument('--classes', type=str, default=None,
+                        help='Comma-separated class ids and/or labels to '
+                             'keep (default: all classes)')
     parser.add_argument('--output', type=str, default=None,
-                        help='Output directory for saved GeoJSON (batch mode) '
-                             'or detections JSON (video mode)')
+                        help='Output directory for the GeoJSON '
+                             '(default: next to the input video)')
+    parser.add_argument('--post-telesto', action='store_true',
+                        help='Upload the resulting FeatureCollection to the '
+                             'TELESTO backend (default: off). Only meaningful '
+                             'once coordinates are geographic — the pixel-'
+                             'space output must first go through 3DGS '
+                             'raycasting.')
+    parser.add_argument('--telesto-base-url', type=str,
+                        default=os.environ.get('TELESTO_BASE_URL', ''),
+                        help='TELESTO API base URL (or env TELESTO_BASE_URL; '
+                             'default: the client\'s built-in production URL)')
     parser.add_argument('-v', '--verbose', action='store_true')
-
-    # Video mode options
-    video_group = parser.add_argument_group('Video mode options')
-    video_group.add_argument('--stride', type=int, default=5,
-                             help='Process every Nth video frame (default: 5)')
-    video_group.add_argument('--tracker', type=str, default='bytetrack.yaml',
-                             help='Ultralytics tracker config: bytetrack.yaml '
-                                  'or botsort.yaml (default: bytetrack.yaml)')
-    video_group.add_argument('--sample-seconds', type=float, default=1.0,
-                             help='Min seconds between emissions of the same '
-                                  'track id; 0 = every processed frame '
-                                  '(default: 1.0)')
-    video_group.add_argument('--full-mask', action='store_true',
-                             help='Emit legacy full mask polygons + centroid '
-                                  'instead of geometry-aware boundary points')
-    video_group.add_argument('--classes', type=str, default=None,
-                             help='Comma-separated class ids and/or labels to '
-                                  'keep (default: all classes)')
-
-    # FUTURISED API options
-    api_group = parser.add_argument_group('FUTURISED API options')
-    api_group.add_argument(
-        '--api-media-key', type=str,
-        default=os.environ.get('FUTURISED_MEDIA_API_KEY', ''),
-        help='Media Files API key (or env FUTURISED_MEDIA_API_KEY)',
-    )
-    api_group.add_argument(
-        '--api-org-id', type=str,
-        default=os.environ.get(
-            'FUTURISED_ORG_ID',
-            '66f9f3ae-cd33-4313-b474-ae24e923a185',
-        ),
-        help='Organisation UUID for media API (or env FUTURISED_ORG_ID)',
-    )
-    api_group.add_argument(
-        '--api-telemetry-token', type=str,
-        default=os.environ.get('FUTURISED_TELEMETRY_TOKEN', ''),
-        help='Telemetry API bearer token (or env FUTURISED_TELEMETRY_TOKEN)',
-    )
-    api_group.add_argument(
-        '--api-telemetry-project', type=str, default='Triffid_test',
-        help='Telemetry project name (default: Triffid_test)',
-    )
-    api_group.add_argument(
-        '--api-poll-interval', type=float, default=10.0,
-        help='Seconds between API polls (default: 10)',
-    )
-    api_group.add_argument(
-        '--api-camera', type=str, default='Wide',
-        help='Camera filter: Wide, Zoom, Thermal, or empty for all (default: Wide)',
-    )
-    api_group.add_argument(
-        '--api-download-dir', type=str, default='./uav_images',
-        help='Local directory for downloaded images (default: ./uav_images)',
-    )
 
     args = parser.parse_args()
 
@@ -1113,69 +717,40 @@ def main():
     pipeline = UAVPipeline(
         model_path=args.model,
         confidence=args.confidence,
-        mqtt_host=args.mqtt_host,
-        mqtt_port=args.mqtt_port,
-        mqtt_topic=args.mqtt_topic,
         yolo_imgsz=args.imgsz,
-        # Video mode is offline (pixel-space JSON only) — no MQTT needed.
-        enable_mqtt=not bool(args.video),
     )
 
     try:
-        if args.image:
-            result = pipeline.process_image(args.image)
-            if result:
-                print(json.dumps(result, indent=2))
-        elif args.batch:
-            _process_batch(pipeline, args.batch, args.output)
-        elif args.watch:
-            _watch_directory(pipeline, args.watch)
-        elif args.video:
-            class_filter = None
-            if args.classes:
-                class_filter = set()
-                for tok in args.classes.split(','):
-                    tok = tok.strip()
-                    if not tok:
-                        continue
-                    # Accept either numeric ids or class labels.
-                    class_filter.add(int(tok) if tok.isdigit() else tok.lower())
-            result = pipeline.process_video(
-                args.video,
-                output_path=args.output,
-                stride=args.stride,
-                tracker=args.tracker,
-                sample_seconds=args.sample_seconds,
-                classes=class_filter,
-                detail='full' if args.full_mask else 'boundary',
-            )
-            if result is not None:
-                print(json.dumps({
-                    k: v for k, v in result.items() if k != 'frames'
-                }, indent=2))
-        elif args.poll_api:
-            if not args.api_media_key:
-                parser.error(
-                    '--poll-api requires --api-media-key or '
-                    'env FUTURISED_MEDIA_API_KEY'
-                )
-            client = FuturisedClient(
-                media_api_key=args.api_media_key,
-                org_id=args.api_org_id,
-                telemetry_token=args.api_telemetry_token or None,
-                telemetry_project=args.api_telemetry_project,
-                download_dir=args.api_download_dir,
-            )
-            _poll_api(
-                pipeline, client,
-                poll_interval=args.api_poll_interval,
-                camera=args.api_camera,
-                output_dir=args.output,
-            )
+        collection = pipeline.process_video(
+            args.video,
+            output_path=args.output or str(Path(args.video).parent),
+            stride=args.stride,
+            tracker=args.tracker,
+            sample_seconds=args.sample_seconds,
+            classes=_parse_class_filter(args.classes),
+        )
     except KeyboardInterrupt:
-        pass
-    finally:
-        pipeline.shutdown()
+        return
+
+    if collection is None:
+        raise SystemExit(1)
+
+    print(json.dumps(collection['metadata'], indent=2))
+
+    if args.post_telesto:
+        try:
+            from triffid_telesto.telesto_client import TelestoClient
+        except ImportError as e:
+            raise SystemExit(
+                f'--post-telesto needs the triffid_telesto package on '
+                f'PYTHONPATH (src/ of this repo): {e}'
+            )
+        client = (
+            TelestoClient(base_url=args.telesto_base_url)
+            if args.telesto_base_url else TelestoClient()
+        )
+        results = client.upload_collection(collection)
+        log.info(f'Uploaded {len(results)} features to TELESTO.')
 
 
 if __name__ == '__main__':
