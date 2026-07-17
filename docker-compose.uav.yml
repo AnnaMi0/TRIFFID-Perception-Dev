@@ -19,17 +19,18 @@ services:
 
     volumes:
       - ./src/triffid_uav_perception:/app/src/triffid_uav_perception  # source (editable)
-      - ./uav_images:/app/images                                      # input images
-      - ./uav_data:/app/uav_data                                      # additional input images
-      - ./uav_videos:/app/videos                                      # input videos (video mode)
-      - ./uav_samples:/app/samples                                    # output GeoJSON / detections JSON
+      - ./src/triffid_telesto:/app/src/triffid_telesto                # TELESTO REST client (--post-telesto)
+      - ./uav_data:/app/uav_data                                      # additional input media
+      - ./uav_videos:/app/videos                                      # input videos
+      - ./uav_samples:/app/samples                                    # output GeoJSON
       - ./best.pt:/app/best.pt:ro                                     # YOLO model weights
+      - ./classes.txt:/app/classes.txt:ro                             # class table (consistency test)
 
-    network_mode: host    # so MQTT on localhost is accessible
+    network_mode: host    # so --post-telesto can reach the network directly
     ipc: host
 
     environment:
-      - PYTHONPATH=/app/src/triffid_uav_perception
+      - PYTHONPATH=/app/src/triffid_uav_perception:/app/src
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
 

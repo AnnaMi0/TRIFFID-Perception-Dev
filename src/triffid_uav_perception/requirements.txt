@@ -1,5 +1,4 @@
 numpy<2
 opencv-python-headless
 ultralytics
-paho-mqtt
-lapx        # ByteTrack/BoT-SORT association (ultralytics model.track in video mode)
+lapx        # ByteTrack/BoT-SORT association (ultralytics model.track)
