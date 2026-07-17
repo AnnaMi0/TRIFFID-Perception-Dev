@@ -13,8 +13,13 @@ output_rosbag/
 uav_data/
 uav_videos/
 
-# Video-mode detection runs (can be very large)
-uav_samples/*_detections.json
+# Runtime output directories (detection runs, GeoJSON snapshots)
+samples/
+uav_samples/
+
+# Stale byproducts
+*.pid
+*.bak
 
 # ROS2 colcon build artifacts
 build/
