@@ -3,8 +3,11 @@ TRIFFID UAV Perception Node
 =============================
 Standalone pipeline (no ROS2) that processes drone video:
 
-  1. Read frames from a video file (offline recording; a live FUTURISED
-     API stream will plug in here later — see api_client.py)
+  1. Read frames from a video file — either a local recording, or (PoC,
+     --poll-api) a video polled from the FUTURISED media-upload API. See
+     api_client.py; FUTURISED does not stream live video today, it serves
+     uploaded files the same way it serves images, so "live" here means
+     "poll for newly uploaded videos and process each one."
   2. Run the YOLO-seg model with persistent ByteTrack IDs across frames
   3. Reduce each detection to a handful of independent pixel sample points
      (not an outline) — how many is decided by its classes.txt geometry
@@ -19,6 +22,10 @@ Usage:
   python -m triffid_uav_perception.uav_node video.mp4
   python -m triffid_uav_perception.uav_node video.mp4 \\
       --model best.pt --stride 5 --sample-seconds 1.0 --output ./samples
+
+  # PoC: poll FUTURISED for new video uploads instead of a local file
+  python -m triffid_uav_perception.uav_node --poll-api \\
+      --api-media-key "$FUTURISED_MEDIA_API_KEY" --output ./uav_samples
 """
 
 import argparse
@@ -32,6 +39,8 @@ from typing import Optional
 
 import cv2
 import numpy as np
+
+from triffid_uav_perception.api_client import FuturisedClient
 
 try:
     from ultralytics import YOLO
@@ -663,12 +672,80 @@ class UAVPipeline:
         return detections
 
 
+def _upload_to_telesto(collection: dict, telesto_base_url: str = '') -> int:
+    """Upload a FeatureCollection to TELESTO via telesto_client. Returns
+    the number of features uploaded. Raises SystemExit if the package
+    (repo-local, not pip-installed) isn't on PYTHONPATH."""
+    try:
+        from triffid_telesto.telesto_client import TelestoClient
+    except ImportError as e:
+        raise SystemExit(
+            f'--post-telesto needs the triffid_telesto package on '
+            f'PYTHONPATH (src/ of this repo): {e}'
+        )
+    client = (
+        TelestoClient(base_url=telesto_base_url)
+        if telesto_base_url else TelestoClient()
+    )
+    results = client.upload_collection(collection)
+    log.info(f'Uploaded {len(results)} features to TELESTO.')
+    return len(results)
+
+
+def _poll_api_video_once(pipeline: UAVPipeline, client: FuturisedClient,
+                         camera: str, output_path: Optional[str],
+                         post_telesto: bool = False,
+                         telesto_base_url: str = '',
+                         **video_kwargs) -> int:
+    """One poll+download+process pass. Returns the number of videos processed.
+
+    Split out from the poll loop so it's unit-testable without mocking
+    ``time.sleep``/``KeyboardInterrupt``.
+    """
+    new_videos = client.poll_new_images(
+        camera_filter=camera, extensions={'.MP4', '.MOV'},
+    )
+    for video_path in new_videos:
+        log.info(f'Processing downloaded video: {video_path}')
+        collection = pipeline.process_video(
+            str(video_path), output_path=output_path, **video_kwargs,
+        )
+        if collection is not None and post_telesto:
+            _upload_to_telesto(collection, telesto_base_url)
+    return len(new_videos)
+
+
+def _poll_api_video(pipeline: UAVPipeline, client: FuturisedClient,
+                    poll_interval: float, camera: str,
+                    output_path: Optional[str], **video_kwargs):
+    """Poll FUTURISED for new video uploads and process each one (PoC).
+
+    FUTURISED's Media Files API serves *uploaded* files, not a continuous
+    stream — this polls for newly-appeared ``.MP4``/``.MOV`` files the same
+    way the old still-image poll mode watched for JPEGs, and runs the full
+    video pipeline on each as it's found.
+    """
+    log.info(
+        f'Polling FUTURISED for new video uploads every {poll_interval}s '
+        f'(camera={camera or "all"}) — PoC.'
+    )
+    while True:
+        try:
+            _poll_api_video_once(pipeline, client, camera, output_path,
+                                 **video_kwargs)
+            time.sleep(poll_interval)
+        except KeyboardInterrupt:
+            break
+    log.info('API polling stopped.')
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='TRIFFID UAV Perception Pipeline — video in, '
                     'pixel-space GeoJSON out (for 3DGS raycasting)',
     )
-    parser.add_argument('video', type=str, help='Input video file')
+    parser.add_argument('video', type=str, nargs='?', default=None,
+                        help='Input video file (omit when using --poll-api)')
 
     parser.add_argument('--model', type=str, default='best.pt',
                         help='YOLO model path (default: best.pt)')
@@ -703,7 +780,54 @@ def main():
                              'default: the client\'s built-in production URL)')
     parser.add_argument('-v', '--verbose', action='store_true')
 
+    api_group = parser.add_argument_group(
+        'FUTURISED API poll mode (PoC) — poll for new video uploads '
+        'instead of processing a local file',
+    )
+    api_group.add_argument(
+        '--poll-api', action='store_true',
+        help='Poll the FUTURISED Media Files API for new video uploads '
+             '(.mp4/.mov) and process each one as it appears. Proof of '
+             'concept: FUTURISED serves uploaded files, not a continuous '
+             'live stream, and video support there is unconfirmed.',
+    )
+    api_group.add_argument(
+        '--api-media-key', type=str,
+        default=os.environ.get('FUTURISED_MEDIA_API_KEY', ''),
+        help='Media Files API key (or env FUTURISED_MEDIA_API_KEY)',
+    )
+    api_group.add_argument(
+        '--api-org-id', type=str,
+        default=os.environ.get(
+            'FUTURISED_ORG_ID', '66f9f3ae-cd33-4313-b474-ae24e923a185',
+        ),
+        help='Organisation UUID for the media API (or env FUTURISED_ORG_ID)',
+    )
+    api_group.add_argument(
+        '--api-camera', type=str, default='Wide',
+        help='Camera filter: Wide, Zoom, Thermal, or empty for all '
+             '(default: Wide)',
+    )
+    api_group.add_argument(
+        '--api-poll-interval', type=float, default=30.0,
+        help='Seconds between polls (default: 30)',
+    )
+    api_group.add_argument(
+        '--api-download-dir', type=str, default='./uav_videos',
+        help='Local directory for downloaded videos (default: ./uav_videos)',
+    )
+
     args = parser.parse_args()
+
+    if args.poll_api and args.video:
+        parser.error('pass either a video file or --poll-api, not both')
+    if not args.poll_api and not args.video:
+        parser.error('a video file is required unless --poll-api is given')
+    if args.poll_api and not args.api_media_key:
+        parser.error(
+            '--poll-api requires --api-media-key or '
+            'env FUTURISED_MEDIA_API_KEY'
+        )
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -715,15 +839,38 @@ def main():
         confidence=args.confidence,
         yolo_imgsz=args.imgsz,
     )
+    video_kwargs = dict(
+        stride=args.stride,
+        tracker=args.tracker,
+        sample_seconds=args.sample_seconds,
+        classes=_parse_class_filter(args.classes),
+    )
+
+    if args.poll_api:
+        client = FuturisedClient(
+            media_api_key=args.api_media_key,
+            org_id=args.api_org_id,
+            download_dir=args.api_download_dir,
+        )
+        try:
+            _poll_api_video(
+                pipeline, client,
+                poll_interval=args.api_poll_interval,
+                camera=args.api_camera,
+                output_path=args.output,
+                post_telesto=args.post_telesto,
+                telesto_base_url=args.telesto_base_url,
+                **video_kwargs,
+            )
+        except KeyboardInterrupt:
+            pass
+        return
 
     try:
         collection = pipeline.process_video(
             args.video,
             output_path=args.output or str(Path(args.video).parent),
-            stride=args.stride,
-            tracker=args.tracker,
-            sample_seconds=args.sample_seconds,
-            classes=_parse_class_filter(args.classes),
+            **video_kwargs,
         )
     except KeyboardInterrupt:
         return
@@ -734,19 +881,7 @@ def main():
     print(json.dumps(collection['metadata'], indent=2))
 
     if args.post_telesto:
-        try:
-            from triffid_telesto.telesto_client import TelestoClient
-        except ImportError as e:
-            raise SystemExit(
-                f'--post-telesto needs the triffid_telesto package on '
-                f'PYTHONPATH (src/ of this repo): {e}'
-            )
-        client = (
-            TelestoClient(base_url=args.telesto_base_url)
-            if args.telesto_base_url else TelestoClient()
-        )
-        results = client.upload_collection(collection)
-        log.info(f'Uploaded {len(results)} features to TELESTO.')
+        _upload_to_telesto(collection, args.telesto_base_url)
 
 
 if __name__ == '__main__':

@@ -25,6 +25,7 @@ from triffid_uav_perception.uav_node import (
     _detection_to_pixel_feature,
     _build_feature_collection,
     _parse_class_filter,
+    _poll_api_video_once,
 )
 from triffid_uav_perception.api_client import (
     FuturisedClient,
@@ -533,3 +534,60 @@ class TestDownloadImage:
 
         assert result == existing
         assert 'abc' in client._seen_ids
+
+
+class TestPollApiVideoOnce:
+    """PoC: FUTURISED-sourced video polling (_poll_api_video_once)."""
+
+    def test_processes_each_downloaded_video(self):
+        client = MagicMock()
+        client.poll_new_images.return_value = [Path('a.mp4'), Path('b.mp4')]
+        pipeline = MagicMock()
+        pipeline.process_video.return_value = {
+            'type': 'FeatureCollection', 'metadata': {}, 'features': [],
+        }
+
+        n = _poll_api_video_once(
+            pipeline, client, camera='Wide', output_path='/out',
+            stride=5, tracker='bytetrack.yaml',
+        )
+
+        assert n == 2
+        client.poll_new_images.assert_called_once_with(
+            camera_filter='Wide', extensions={'.MP4', '.MOV'},
+        )
+        assert pipeline.process_video.call_count == 2
+        pipeline.process_video.assert_any_call(
+            'a.mp4', output_path='/out', stride=5, tracker='bytetrack.yaml',
+        )
+
+    def test_no_new_videos_is_a_noop(self):
+        client = MagicMock()
+        client.poll_new_images.return_value = []
+        pipeline = MagicMock()
+
+        n = _poll_api_video_once(pipeline, client, camera='Wide',
+                                 output_path=None)
+
+        assert n == 0
+        pipeline.process_video.assert_not_called()
+
+    def test_post_telesto_uploads_each_result(self):
+        client = MagicMock()
+        client.poll_new_images.return_value = [Path('a.mp4')]
+        pipeline = MagicMock()
+        pipeline.process_video.return_value = {
+            'type': 'FeatureCollection', 'metadata': {}, 'features': [],
+        }
+
+        with patch(
+            'triffid_uav_perception.uav_node._upload_to_telesto',
+        ) as mock_upload:
+            _poll_api_video_once(
+                pipeline, client, camera='Wide', output_path=None,
+                post_telesto=True, telesto_base_url='https://example.com',
+            )
+
+        mock_upload.assert_called_once_with(
+            pipeline.process_video.return_value, 'https://example.com',
+        )
