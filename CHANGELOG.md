@@ -66,8 +66,26 @@ planned live-video ingestion path.
   meaningful once coordinates are geographic (post-3DGS).
 - `TestClassesTxtConsistency`: the in-code class/geometry/category tables are
   asserted against `classes.txt`, so drift now fails the test suite.
-- Tests for pixel-feature building (incl. ring closure), the FeatureCollection
-  shape and the `--classes` parser.
+- Tests for pixel-feature building, the FeatureCollection shape and the
+  `--classes` parser.
+- Pixel-space geometry is `Point` (1 sample) or `MultiPoint` (several
+  independent samples, no closure) — never a closed `Polygon`/`LineString`
+  outline. These are raw pixel points for independent per-point 3DGS
+  raycasting, not a detection boundary, and packaging them as a shape risked
+  a consumer treating them as an ordered edge instead of independent
+  samples. The original `classes.txt` classification (which still controls
+  sample density — 1 / 4 / 8–12 points) is kept as an informational
+  `classes_txt_geometry` property, separate from `geometry.type`.
+- `--poll-api` (PoC): poll the FUTURISED Media Files API for newly-uploaded
+  `.mp4`/`.mov` files and run `process_video()` on each as it's downloaded
+  — same pattern the old still-image poll mode used, extended to video.
+  FUTURISED serves uploaded files, not a continuous stream, so this is
+  "live" only in the sense of polling for new uploads; video support on
+  the platform side is unconfirmed. New flags `--api-media-key`,
+  `--api-org-id`, `--api-camera`, `--api-poll-interval`,
+  `--api-download-dir` (mirroring the removed mode's flags); `--post-telesto`
+  applies per downloaded video. The `video` positional argument is now
+  optional — exactly one of `video` or `--poll-api` is required.
 
 ### Added — UGV periodic output & input-source selection
 
@@ -85,6 +103,14 @@ planned live-video ingestion path.
   through to `geojson_bridge` (it previously ran on hardcoded defaults).
 - Unit tests: feature accumulation/merge, atomic snapshot writing, per-feature
   API payload regression, dummy-detection class-name regression.
+- `run.sh` `BRIDGE_ENABLED` (default `1`): the separate MQTT→TELESTO bridge
+  process was always launched unconditionally, syncing merged UGV detections
+  to the real backend every 2 s **regardless of `UGV_POST_API`** — that flag
+  only ever controlled `geojson_bridge`'s own periodic flush. `BRIDGE_ENABLED=0`
+  skips the bridge process entirely; combined with the default `UGV_POST_API=0`
+  this is how to run with zero backend posting. `full-test` now errors clearly
+  if the bridge it watches isn't enabled, instead of tailing a log that will
+  never exist.
 
 ### Fixed — UGV
 

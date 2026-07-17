@@ -252,20 +252,48 @@ atomic snapshot to `output_dir/ugv_detections.geojson`.
 
 ## TELESTO Bridge
 
-The `triffid_telesto` package provides a MQTT→TELESTO bridge that:
-1. Subscribes to both UGV (`ugv/detections/front/geojson`) and UAV (`triffid/uav/geojson`) MQTT topics
+**This is what actually reaches the real TELESTO backend, and it runs
+independently of `geojson_bridge`'s own periodic flush** (see
+[GeoJSON Bridge Parameters](#geojson-bridge-parameters) above) — the two
+are separate processes that can both be posting at once if you're not
+careful. If you only want to understand *where your data goes*, read this
+section.
+
+`run.sh start` always launches (unless `BRIDGE_ENABLED=0`) a second,
+independent process — `python3 -m triffid_telesto.bridge` — that:
+1. Subscribes to both UGV (`ugv/detections/front/geojson`) and UAV (`triffid/uav/geojson`, dormant — the UAV pipeline no longer publishes MQTT) MQTT topics on the **local** broker
 2. Normalises all class names to lowercase on receipt
 3. Merges UGV + UAV features into one FeatureCollection
 4. Deduplicates cross-platform: same class within **10 m** → keep highest confidence (`local_frame: true` UGV features always pass through)
-5. Syncs to TELESTO Map Manager API every 2 s via smart PUT/PATCH/DELETE (only when new data arrives)
+5. Every 2 s, **if new data arrived since the last cycle**, calls `TelestoClient.accumulate_collection()` — a real HTTPS call to the actual TELESTO backend (`crispres.com` by default, or `TELESTO_BASE_URL`)
 6. Notifies the observer endpoint on successful sync
+
+**`accumulate_collection` never deletes anything remotely** — for each
+local feature it PUTs if there's no nearby (within 10 m) remote feature of
+the same class, PATCHes if a nearby one has lower confidence, or skips if
+the nearby one is already as good. It's a one-way upsert, not a full sync.
+
+### To run with zero backend posting
+
+Two independent switches, both need to be off:
+- `UGV_POST_API=0` (the default) — stops `geojson_bridge` posting per-feature to the API itself; it writes a local disk snapshot instead.
+- `BRIDGE_ENABLED=0` — stops the separate bridge process above from starting at all, so nothing reaches TELESTO via MQTT either.
+
+```bash
+BRIDGE_ENABLED=0 ./run.sh start        # UGV_POST_API already defaults to 0
+```
+With both off: `ugv_node` and `geojson_bridge` still run and publish to
+local ROS topics + the local MQTT broker (harmless, nothing external
+consumes them), and `geojson_bridge` writes periodic disk snapshots to
+`./samples/ugv_detections.geojson` — but no network call to any backend
+happens anywhere.
 
 ### TELESTO Architecture
 
 ```
 MQTT broker (localhost:$MQTT_PORT)
   ugv/detections/front/geojson  ──┐
-  triffid/uav/geojson            ──┤
+  triffid/uav/geojson (dormant)  ──┤
                                    ▼
                              bridge._on_message()
                                 lowercase 'class' property
@@ -277,15 +305,16 @@ MQTT broker (localhost:$MQTT_PORT)
                                 _deduplicate_features(radius=10 m)
                                    │
                                    ▼
-                             TelestoClient.sync_collection()
-                                GET current remote features
-                                PUT new / PATCH changed / DELETE stale
+                             TelestoClient.accumulate_collection()
+                                PUT new / PATCH improved / skip unchanged
+                                (never deletes)
                                 notify_observer(fe_updated=1)
 ```
 
 ### Running the Bridge
 
-The bridge starts automatically with `./run.sh start`. To run it standalone:
+The bridge starts automatically with `./run.sh start` unless
+`BRIDGE_ENABLED=0`. To run it standalone:
 
 ```bash
 # Inside the container (PYTHONPATH required — no colcon package)
@@ -400,6 +429,7 @@ cd ~/hua_ws
 | `UGV_POST_API` | `0` | `1` = geojson_bridge PUTs the accumulated features to the mapping API every period (instead of disk snapshots) |
 | `UGV_OUTPUT_DIR` | `/ws/samples` | Snapshot directory inside the container (→ `./samples/` on the host) |
 | `UGV_PUBLISH_PERIOD` | `5.0` | Seconds between periodic flushes |
+| `BRIDGE_ENABLED` | `1` | `0` = don't launch the separate MQTT→TELESTO bridge at all — combined with the default `UGV_POST_API=0`, this means zero backend posting. See [TELESTO Bridge](#telesto-bridge). |
 | `TELESTO_BASE_URL` | *(built-in)* | Override TELESTO Map Manager endpoint |
 | `TELESTO_OBSERVER_URL` | *(built-in)* | Override TELESTO Observer endpoint |
 | `RGB_TOPIC` | *(per `SOURCE`)* | Override color image topic for `ugv_node` |

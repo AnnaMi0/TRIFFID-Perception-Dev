@@ -190,6 +190,7 @@ above), it's just never packaged as an outline.
 
 ```bash
 python -m triffid_uav_perception.uav_node VIDEO [options]
+python -m triffid_uav_perception.uav_node --poll-api [options]   # PoC, see below
 ```
 
 | Option | Default | Meaning |
@@ -202,36 +203,61 @@ python -m triffid_uav_perception.uav_node VIDEO [options]
 | `--sample-seconds` | `1.0` | Per-track emission throttle (`0` = off) |
 | `--classes` | *(all)* | Comma-separated class ids and/or labels |
 | `--output` | *(video dir)* | Output directory for the GeoJSON |
-| `--post-telesto` | off | Upload the collection to TELESTO after the run |
+| `--post-telesto` | off | Upload the collection to TELESTO after each video |
 | `--telesto-base-url` | env `TELESTO_BASE_URL` / built-in | Backend override |
+| `--poll-api` | off | Poll FUTURISED for new video uploads instead of a local file (PoC — see below) |
+| `--api-media-key` | env `FUTURISED_MEDIA_API_KEY` | Media Files API key (required with `--poll-api`) |
+| `--api-camera` | `Wide` | Camera filter: `Wide`/`Zoom`/`Thermal`/empty |
+| `--api-poll-interval` | `30` | Seconds between polls |
+| `--api-download-dir` | `./uav_videos` | Where downloaded videos land |
 | `-v` | | Debug logging |
+
+Exactly one of a positional `VIDEO` or `--poll-api` is required.
 
 ## TELESTO Upload (optional)
 
 `--post-telesto` (or `POST_TELESTO=1` with the runner) PUTs every feature to
 the TELESTO Map Manager REST API via `triffid_telesto.telesto_client` after
-the video finishes. It is **off by default** and documented as future-facing:
-the backend expects `[longitude, latitude]` coordinates, so uploading makes
-sense only once the pixel coordinates have been converted through the 3DGS
-raycast. The UGV↔TELESTO MQTT bridge is unaffected — the UAV pipeline no
-longer publishes MQTT at all.
+each video finishes. It is **off by default** and documented as
+future-facing: the backend expects `[longitude, latitude]` coordinates, so
+uploading makes sense only once the pixel coordinates have been converted
+through the 3DGS raycast. The UGV↔TELESTO MQTT bridge is unaffected — the
+UAV pipeline no longer publishes MQTT at all.
 
-## FUTURISED API Client (future video source)
+## FUTURISED Video-Poll Mode (`--poll-api`, PoC)
 
-`api_client.py` (`FuturisedClient`) is kept as a **library** — it is the
-planned ingestion path once drone video is streamed live from the FUTURISED
-cloud instead of copied to disk. The old `--poll-api` still-image mode was
-removed with the geo pipeline.
+FUTURISED's Media Files API serves **uploaded files**, not a continuous
+video stream — there's no true "live" feed to connect to yet, todo.txt
+notes this may change. What `--poll-api` does today: repeatedly call
+`FuturisedClient.poll_new_images(extensions={'.mp4', '.mov'})` (the same
+polling mechanism the old still-image mode used, just pointed at video
+extensions instead of image ones), download each newly-uploaded video, and
+run the normal `process_video()` pipeline on it — same output, same flags,
+same optional `--post-telesto`, one GeoJSON per video.
+
+```bash
+export FUTURISED_MEDIA_API_KEY='your-media-api-key'
+python -m triffid_uav_perception.uav_node --poll-api \
+    --api-camera Wide --api-poll-interval 30 --output ./uav_samples
+```
+
+This is a **proof of concept**: it hasn't been exercised against a real
+FUTURISED account, and whether the platform actually serves `.mp4`/`.mov`
+files through this endpoint yet is unconfirmed. If it doesn't, `list_media()`
+will simply return no matching candidates each poll — nothing breaks, it
+just never finds anything to download.
 
 - **Media Files API** (`dji.getfuturised.com`) — `x-api-key` auth; lists
-  uploaded media (JPEG, MP4) and returns temporary S3 download URLs. Camera
-  suffixes: Wide (`_W`), Zoom (`_Z`), Thermal (`_T`), Split (`_S`).
+  uploaded media and returns temporary S3 download URLs. Camera suffixes:
+  Wide (`_W`), Zoom (`_Z`), Thermal (`_T`), Split (`_S`).
 - **Telemetry API** (`api.getfuturised.com/getDJIData`) — bearer-token auth;
-  real-time drone state. Coordinate values use inconsistent European number
+  real-time drone state, not used by `--poll-api` (kept in `api_client.py`
+  for future use). Coordinate values use inconsistent European number
   formatting (`parse_telemetry_coord` handles the known variants).
 
-The client is fully unit-tested (`test/test_unit.py`) and has no third-party
-dependencies (stdlib `urllib`).
+`api_client.py` has no third-party dependencies (stdlib `urllib`) and is
+fully unit-tested, including the poll+process loop (`TestPollApiVideoOnce`
+in `test/test_unit.py`).
 
 ## Docker Setup
 
