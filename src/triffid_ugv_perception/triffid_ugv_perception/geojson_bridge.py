@@ -4,8 +4,12 @@ TRIFFID GeoJSON Bridge
 Subscribes to UGV detection topic (Detection3DArray in b2/base_link)
 and converts them to RFC-7946 GeoJSON, then:
   1. Publishes as a ROS2 String topic (for debugging / other nodes)
-  2. Optionally PUTs to the TRIFFID mapping API
-  3. Optionally publishes to an MQTT broker
+  2. Optionally publishes to an MQTT broker (per frame, consumed by the
+     TELESTO bridge)
+  3. Periodically (every ``publish_period_s``) flushes the accumulated,
+     deduplicated feature set: PUT per feature to the TRIFFID mapping API
+     when ``publish_to_api`` is true, otherwise an atomic GeoJSON snapshot
+     to ``output_dir``/ugv_detections.geojson
 
 Coordinate handling:
   - Detections arrive in ``b2/base_link`` (X=forward, Y=left, Z=up).
@@ -26,7 +30,10 @@ API endpoint (when enabled): https://crispres.com/wp-json/map-manager/v1/feature
 import collections
 import json
 import math
+import os
+import queue
 import threading
+from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import URLError
 
@@ -155,6 +162,27 @@ def _deduplicate_features(features: list, radius_m: float) -> list:
     return kept
 
 
+def _merge_features(accumulated: list, new: list, radius_m: float) -> list:
+    """Merge new features into the accumulated set with spatial dedup.
+
+    Growth is bounded by the dedup: repeated sightings of the same object
+    collapse to the single highest-confidence feature within *radius_m*.
+    """
+    return _deduplicate_features(accumulated + new, radius_m)
+
+
+def _atomic_write_geojson(path, collection: dict) -> None:
+    """Write a GeoJSON snapshot atomically (tmp file + os.replace).
+
+    Readers never see a half-written file, even if they poll mid-write.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(json.dumps(collection, indent=2))
+    os.replace(tmp, path)
+
+
 class GeoJSONBridge(Node):
     """Convert ROS2 detections to GeoJSON and push to TRIFFID API."""
 
@@ -173,9 +201,13 @@ class GeoJSONBridge(Node):
         self.declare_parameter('mqtt_port', 1883)
         self.declare_parameter('mqtt_topic', 'ugv/detections/front/geojson')
         self.declare_parameter('dedup_radius_m', 3.0)
+        self.declare_parameter('publish_period_s', 5.0)
+        self.declare_parameter('output_dir', '/ws/samples')
 
         self.api_url = self.get_parameter('api_url').value
         self.publish_to_api = self.get_parameter('publish_to_api').value
+        self.publish_period_s = float(self.get_parameter('publish_period_s').value)
+        self.output_dir = self.get_parameter('output_dir').value
 
         # GPS state
         # Sliding window for median filtering of noisy GPS fixes
@@ -238,7 +270,11 @@ class GeoJSONBridge(Node):
 
         self.get_logger().info('GeoJSON Bridge started.')
         self.get_logger().info(f'  API URL: {self.api_url}')
-        self.get_logger().info(f'  Publish to API: {self.publish_to_api}')
+        self.get_logger().info(
+            f'  Every {self.publish_period_s}s: '
+            + (f'PUT to API' if self.publish_to_api
+               else f'snapshot to {self.output_dir}/ugv_detections.geojson')
+        )
         if self.gps_valid:
             self.get_logger().info(
                 f'  GPS seeded from params: ({self.robot_lat}, {self.robot_lon})'
@@ -281,6 +317,22 @@ class GeoJSONBridge(Node):
                 except Exception as e:
                     self.get_logger().warn(f'MQTT connect failed: {e}')
                     self._mqtt_enabled = False
+
+        # ── Periodic flush (disk snapshot / API upload) ─────────────
+        # Features accumulate across frames (spatially deduplicated) and
+        # are flushed every publish_period_s. API uploads run on a single
+        # long-lived worker so a slow backend can never pile up threads;
+        # the depth-1 queue drops the older snapshot when the worker lags
+        # (each snapshot supersedes the previous one anyway).
+        self._accumulated = []
+        self._api_queue = queue.Queue(maxsize=1)
+        self._api_worker = None
+        if self.publish_to_api:
+            self._api_worker = threading.Thread(
+                target=self._api_worker_loop, daemon=True,
+            )
+            self._api_worker.start()
+        self.create_timer(self.publish_period_s, self._periodic_flush)
 
     #  GPS (position tracking with median filter)
     def gps_callback(self, msg: NavSatFix):
@@ -552,11 +604,14 @@ class GeoJSONBridge(Node):
         geojson['features'] = _deduplicate_features(
             geojson['features'], self._dedup_radius_m
         )
+        self._accumulated = _merge_features(
+            self._accumulated, geojson['features'], self._dedup_radius_m,
+        )
         self._publish(geojson)
 
     #  Publishing
     def _publish(self, geojson: dict):
-        """Publish GeoJSON to ROS2 topic, MQTT, and optionally to the API."""
+        """Publish GeoJSON to the ROS2 topic and MQTT (per frame)."""
         json_str = json.dumps(geojson, indent=2)
 
         msg = String()
@@ -582,34 +637,89 @@ class GeoJSONBridge(Node):
             throttle_duration_sec=1.0,
         )
 
+    #  Periodic flush (timer)
+    def _periodic_flush(self):
+        """Flush the accumulated feature set: API upload or disk snapshot."""
+        if not self._accumulated:
+            return
+        collection = {
+            "type": "FeatureCollection",
+            "features": list(self._accumulated),
+        }
         if self.publish_to_api:
-            threading.Thread(
-                target=self._send_to_api,
-                args=(json_str,),
-                daemon=True,
-            ).start()
+            # Drop the stale queued snapshot (if any) — the newest one
+            # contains everything the older one did.
+            try:
+                self._api_queue.put_nowait(collection)
+            except queue.Full:
+                try:
+                    self._api_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._api_queue.put_nowait(collection)
+                except queue.Full:
+                    pass
+        else:
+            path = Path(self.output_dir) / 'ugv_detections.geojson'
+            try:
+                _atomic_write_geojson(path, collection)
+                self.get_logger().info(
+                    f'Snapshot: {len(collection["features"])} features → {path}',
+                    throttle_duration_sec=30.0,
+                )
+            except OSError as e:
+                self.get_logger().warn(
+                    f'GeoJSON snapshot write failed: {e}',
+                    throttle_duration_sec=30.0,
+                )
 
-    def _send_to_api(self, json_str: str):
-        # PUT GeoJSON to the TRIFFID mapping API.
-        try:
-            req = Request(
-                self.api_url,
-                data=json_str.encode('utf-8'),
-                method='PUT',
-                headers={'Content-Type': 'application/json'},
+    def _api_worker_loop(self):
+        """Single long-lived uploader; a None item is the shutdown sentinel."""
+        while True:
+            collection = self._api_queue.get()
+            if collection is None:
+                return
+            self._send_to_api(collection)
+
+    def _send_to_api(self, collection: dict):
+        """PUT each feature to the TRIFFID mapping API.
+
+        The API takes one {geometry, properties} object per request —
+        not a whole FeatureCollection (see telesto_client.put_feature).
+        """
+        features = collection.get('features', [])
+        ok = 0
+        for feature in features:
+            payload = json.dumps({
+                'geometry': feature.get('geometry'),
+                'properties': feature.get('properties'),
+            }).encode('utf-8')
+            try:
+                req = Request(
+                    self.api_url,
+                    data=payload,
+                    method='PUT',
+                    headers={'Content-Type': 'application/json'},
+                )
+                with urlopen(req, timeout=5) as resp:
+                    if resp.status in (200, 201):
+                        ok += 1
+                    else:
+                        self.get_logger().warn(
+                            f'API PUT returned {resp.status}'
+                        )
+            except URLError as e:
+                self.get_logger().warn(
+                    f'API PUT failed: {e}', throttle_duration_sec=10.0
+                )
+            except Exception as e:
+                self.get_logger().error(f'API PUT error: {e}')
+        if features:
+            self.get_logger().info(
+                f'API upload: {ok}/{len(features)} features OK',
+                throttle_duration_sec=10.0,
             )
-            with urlopen(req, timeout=5) as resp:
-                status = resp.status
-                if status in (200, 201):
-                    self.get_logger().debug(f'API PUT OK ({status})')
-                else:
-                    self.get_logger().warn(f'API PUT returned {status}')
-        except URLError as e:
-            self.get_logger().warn(
-                f'API PUT failed: {e}', throttle_duration_sec=10.0
-            )
-        except Exception as e:
-            self.get_logger().error(f'API PUT error: {e}')
 
 
     #  SimpleStyle helpers
@@ -760,16 +870,30 @@ class GeoJSONBridge(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    node = GeoJSONBridge()
+    node = None
     try:
+        node = GeoJSONBridge()
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        if node._mqtt_client is not None:
-            node._mqtt_client.loop_stop()
-            node._mqtt_client.disconnect()
-        node.destroy_node()
+        if node is not None:
+            if node._api_worker is not None:
+                # Best-effort worker stop: clear any queued snapshot and
+                # deliver the shutdown sentinel (worker is a daemon, so a
+                # full queue at exit is not fatal).
+                try:
+                    node._api_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    node._api_queue.put_nowait(None)
+                except queue.Full:
+                    pass
+            if node._mqtt_client is not None:
+                node._mqtt_client.loop_stop()
+                node._mqtt_client.disconnect()
+            node.destroy_node()
         rclpy.shutdown()
 
 

@@ -1986,6 +1986,140 @@ class TestSpatialDedup:
         assert len(result) == 2
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+#  PERIODIC FLUSH (accumulation, disk snapshot, API payload)
+# ═══════════════════════════════════════════════════════════════════════════
+
+from unittest.mock import MagicMock, patch  # noqa: E402
+
+from triffid_ugv_perception.geojson_bridge import (  # noqa: E402
+    GeoJSONBridge,
+    _atomic_write_geojson,
+    _merge_features,
+)
+from triffid_ugv_perception.ugv_node import TARGET_CLASSES  # noqa: E402
+
+
+def _gps_feature(track_id, cls, conf, lon, lat):
+    return {
+        'type': 'Feature',
+        'id': str(track_id),
+        'geometry': {'type': 'Point', 'coordinates': [lon, lat]},
+        'properties': {
+            'class': cls,
+            'id': str(track_id),
+            'confidence': conf,
+            'local_frame': False,
+        },
+    }
+
+
+class TestMergeFeatures:
+    """Cross-frame accumulation used by the periodic flush."""
+
+    def test_repeated_sighting_collapses_to_best(self):
+        acc = [_gps_feature(1, 'building', 0.6, 13.3510, 49.7260)]
+        new = [_gps_feature(1, 'building', 0.9, 13.35101, 49.72601)]  # ~1 m
+        merged = _merge_features(acc, new, radius_m=3.0)
+        assert len(merged) == 1
+        assert merged[0]['properties']['confidence'] == 0.9
+
+    def test_different_classes_kept(self):
+        acc = [_gps_feature(1, 'building', 0.9, 13.3510, 49.7260)]
+        new = [_gps_feature(2, 'citizen', 0.8, 13.3510, 49.7260)]
+        merged = _merge_features(acc, new, radius_m=3.0)
+        assert len(merged) == 2
+
+    def test_far_apart_same_class_kept(self):
+        acc = [_gps_feature(1, 'pole', 0.9, 13.3510, 49.7260)]
+        new = [_gps_feature(2, 'pole', 0.8, 13.3520, 49.7260)]  # ~72 m
+        merged = _merge_features(acc, new, radius_m=3.0)
+        assert len(merged) == 2
+
+    def test_growth_is_bounded_by_dedup(self):
+        acc = []
+        for _ in range(10):  # same object seen 10 frames in a row
+            acc = _merge_features(
+                acc, [_gps_feature(1, 'building', 0.7, 13.3510, 49.7260)],
+                radius_m=3.0,
+            )
+        assert len(acc) == 1
+
+
+class TestAtomicWrite:
+
+    def test_snapshot_written_and_parses(self, tmp_path):
+        path = tmp_path / 'nested' / 'ugv_detections.geojson'
+        collection = {
+            'type': 'FeatureCollection',
+            'features': [_gps_feature(1, 'building', 0.9, 13.35, 49.72)],
+        }
+        _atomic_write_geojson(path, collection)
+        assert path.is_file()
+        parsed = json.loads(path.read_text())
+        assert parsed['type'] == 'FeatureCollection'
+        assert len(parsed['features']) == 1
+        # No temp-file residue
+        assert list(path.parent.glob('*.tmp')) == []
+
+    def test_overwrite(self, tmp_path):
+        path = tmp_path / 'ugv_detections.geojson'
+        _atomic_write_geojson(path, {'type': 'FeatureCollection',
+                                     'features': []})
+        _atomic_write_geojson(path, {'type': 'FeatureCollection',
+                                     'features': [_gps_feature(
+                                         1, 'pole', 0.5, 13.35, 49.72)]})
+        assert len(json.loads(path.read_text())['features']) == 1
+
+
+class TestSendToApiPayload:
+    """Regression: the API takes one {geometry, properties} PUT per feature,
+    never a whole FeatureCollection body."""
+
+    def _bridge(self):
+        bridge = GeoJSONBridge.__new__(GeoJSONBridge)
+        bridge.api_url = 'https://example.com/features'
+        bridge.get_logger = MagicMock()
+        return bridge
+
+    def test_one_put_per_feature_with_expected_body(self):
+        features = [
+            _gps_feature(1, 'building', 0.9, 13.351, 49.726),
+            _gps_feature(2, 'citizen', 0.8, 13.352, 49.727),
+        ]
+        collection = {'type': 'FeatureCollection', 'features': features}
+
+        with patch('triffid_ugv_perception.geojson_bridge.urlopen') as mock_open:
+            mock_open.return_value.__enter__.return_value.status = 200
+            self._bridge()._send_to_api(collection)
+
+        assert mock_open.call_count == 2
+        for call, feature in zip(mock_open.call_args_list, features):
+            req = call.args[0]
+            assert req.get_method() == 'PUT'
+            body = json.loads(req.data.decode('utf-8'))
+            assert set(body.keys()) == {'geometry', 'properties'}
+            assert body['geometry'] == feature['geometry']
+            assert body['properties'] == feature['properties']
+
+    def test_empty_collection_makes_no_requests(self):
+        with patch('triffid_ugv_perception.geojson_bridge.urlopen') as mock_open:
+            self._bridge()._send_to_api({'type': 'FeatureCollection',
+                                         'features': []})
+        assert mock_open.call_count == 0
+
+
+class TestDummyDetection:
+    """Regression: dummy class name must come from the shared ontology
+    (lowercase), not a hand-typed capitalised variant."""
+
+    def test_class_name_in_target_classes(self):
+        node = UGVPerceptionNode.__new__(UGVPerceptionNode)
+        dets = node._dummy_detection(np.zeros((10, 20, 3), dtype=np.uint8))
+        assert dets[0]['class_name'] in TARGET_CLASSES.values()
+        assert dets[0]['class_name'] == TARGET_CLASSES[dets[0]['class_id']]
+
+
 #  Entry point
 
 if __name__ == '__main__':

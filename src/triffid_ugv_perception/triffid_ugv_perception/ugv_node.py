@@ -121,12 +121,13 @@ TARGET_CLASSES = {
 # Frame IDs
 BASE_FRAME = 'b2/base_link'
 
-# Default topic names (placeholders — update when partner names are final)
-# TODO(topic-names): Replace these defaults once Ondřej / Angel confirm
-#   the actual RealSense topic names under the /b2/ namespace.
-DEFAULT_RGB_TOPIC = '/b2/camera/color/image_raw'
-DEFAULT_DEPTH_TOPIC = '/b2/camera/aligned_depth_to_color/image_raw'
-DEFAULT_CAMERA_INFO_TOPIC = '/b2/camera/color/camera_info'
+# Default topic names: the rosbag-replay set (matches
+# config/bag_qos_overrides.yaml and run.sh). Live-camera topics are passed
+# in by run.sh (SOURCE=live) or via the rgb_image_topic/... parameters;
+# final partner names under the /b2/ namespace are still pending.
+DEFAULT_RGB_TOPIC = '/camera_front/raw_image'
+DEFAULT_DEPTH_TOPIC = '/camera_front/realsense_front/depth/image_rect_raw'
+DEFAULT_CAMERA_INFO_TOPIC = '/camera_front/camera_info'
 
 # Maximum number of depth pixels to sample per detection (for efficiency)
 _MAX_DEPTH_SAMPLES = 500
@@ -150,6 +151,7 @@ class UGVPerceptionNode(Node):
         self.declare_parameter('tracker_max_age', 30)
         self.declare_parameter('tracker_n_init', 3)
         self.declare_parameter('tracker_pos_gate', 2.0)
+        self.declare_parameter('nms_merge_dist_m', 0.5)
         self.declare_parameter('publish_debug_image', True)
         # Topic names (placeholders — override in launch file when final names known)
         self.declare_parameter('rgb_image_topic', DEFAULT_RGB_TOPIC)
@@ -167,6 +169,7 @@ class UGVPerceptionNode(Node):
         self.tracker_max_age = self.get_parameter('tracker_max_age').value
         self.tracker_n_init = self.get_parameter('tracker_n_init').value
         self.tracker_pos_gate = self.get_parameter('tracker_pos_gate').value
+        self.nms_merge_dist_m = self.get_parameter('nms_merge_dist_m').value
         self.publish_debug_image = self.get_parameter('publish_debug_image').value
         self.rgb_topic = self.get_parameter('rgb_image_topic').value
         self.depth_topic = self.get_parameter('depth_image_topic').value
@@ -382,6 +385,10 @@ class UGVPerceptionNode(Node):
                 tuple(median_pt), camera_frame, self.target_frame,
                 msg.header.stamp,
             )
+            if pt_base is None:
+                # No valid transform — a camera-frame position labeled as
+                # base_link would poison downstream geo-referencing.
+                continue
 
             # ── Compute 3D bbox extent in base_link ─────────────────
             pt_min_cam = np.min(matched_pts, axis=0)
@@ -426,7 +433,9 @@ class UGVPerceptionNode(Node):
             })
 
         # ── Step 5.5: 3-D NMS — deduplicate overlapping detections ───
-        detections_3d = self._nms_3d(detections_3d, dist_thresh=0.5)
+        detections_3d = self._nms_3d(
+            detections_3d, dist_thresh=float(self.nms_merge_dist_m),
+        )
 
         # ── Step 6: Track across frames (IoU on RGB bboxes) ─────────
         tracked = self.tracker.update(detections_3d)
@@ -524,7 +533,7 @@ class UGVPerceptionNode(Node):
         return [{
             'bbox': (0.0, 0.0, float(w), float(h)),
             'class_id': 0,
-            'class_name': 'Water',
+            'class_name': TARGET_CLASSES[0],
             'confidence': 0.99,
             'mask': None,
         }]
@@ -718,7 +727,8 @@ class UGVPerceptionNode(Node):
 
     def _transform_point(self, point_cam, source_frame, target_frame, stamp):
         """Transform a single 3D point between frames using TF2.
-        Returns (x, y, z) in target frame, or the original point on failure.
+        Returns (x, y, z) in target frame, or None on failure (consistent
+        with _transform_points_batch — callers must skip the detection).
         """
         pose_msg = PoseStamped()
         pose_msg.header.stamp = stamp
@@ -743,7 +753,7 @@ class UGVPerceptionNode(Node):
                 f'TF {source_frame}→{target_frame} failed: {e}',
                 throttle_duration_sec=5.0,
             )
-            return point_cam
+            return None
 
     def _bbox_to_3d_corners(self, u1, v1, u2, v2, depth, fx, fy, cx, cy):
         """Back-project 2D bbox corners to 3D at a given depth.

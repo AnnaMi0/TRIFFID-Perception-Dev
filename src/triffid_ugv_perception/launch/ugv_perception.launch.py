@@ -11,14 +11,20 @@ def generate_launch_description():
         DeclareLaunchArgument('confidence_threshold', default_value='0.35'),
         DeclareLaunchArgument('target_frame', default_value='b2/base_link'),
 
-        # Configurable topic names (pixel-aligned RGB-D camera)
+        # Configurable topic names (pixel-aligned RGB-D camera) — defaults
+        # match the ugv_node defaults (rosbag-replay topic set)
         DeclareLaunchArgument('rgb_image_topic',
-                              default_value='/b2/camera/color/image_raw'),
+                              default_value='/camera_front/raw_image'),
         DeclareLaunchArgument('depth_image_topic',
-                              default_value='/b2/camera/aligned_depth_to_color/image_raw'),
+                              default_value='/camera_front/realsense_front/depth/image_rect_raw'),
         DeclareLaunchArgument('camera_info_topic',
-                              default_value='/b2/camera/color/camera_info'),
+                              default_value='/camera_front/camera_info'),
         DeclareLaunchArgument('use_dummy_detections', default_value='false'),
+
+        # GeoJSON bridge arguments
+        DeclareLaunchArgument('publish_to_api', default_value='false'),
+        DeclareLaunchArgument('publish_period_s', default_value='5.0'),
+        DeclareLaunchArgument('output_dir', default_value='/ws/samples'),
 
         # UGV Perception Node
         Node(
@@ -43,5 +49,10 @@ def generate_launch_description():
             executable='geojson_bridge',
             name='geojson_bridge',
             output='screen',
+            parameters=[{
+                'publish_to_api': LaunchConfiguration('publish_to_api'),
+                'publish_period_s': LaunchConfiguration('publish_period_s'),
+                'output_dir': LaunchConfiguration('output_dir'),
+            }],
         ),
     ])
