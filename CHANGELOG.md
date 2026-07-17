@@ -6,6 +6,104 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [3.0.0] — 2026-07-17
+
+Major cleanup: one way to run each component. **Contains breaking changes.**
+
+### Removed — UAV geo-projection pipeline (BREAKING)
+
+The UAV module is now **video-only**: video in, pixel-space GeoJSON out (for
+downstream 3DGS raycasting). Everything below was deleted (recoverable from
+git history, tag ≤ 2.4.0):
+
+- Run modes `--image`, `--batch`, `--watch`, `--poll-api` and the
+  mutually-exclusive mode group — the video path is now a positional argument
+  (`python -m triffid_uav_perception.uav_node VIDEO`).
+- `geo.py` (gimbal/GPS ray-cast projection) and `metadata.py` (DJI XMP
+  extraction), plus their unit-test suites.
+- UAV-side MQTT publishing (`--mqtt-*` flags, `paho-mqtt` dependency,
+  mosquitto in `Dockerfile.uav`). The UGV → mosquitto → `triffid_telesto`
+  bridge chain is untouched.
+- `--full-mask` legacy output (`centroid` + full `mask_polygon`) and the
+  custom frames-JSON schema.
+- `run_uav.sh` subcommands `process`, `batch`, `watch`, `poll-api` and the
+  `VIDEO_CONFIDENCE`/`MQTT_*`/`FUTURISED_*` env vars.
+- `run_telesto.sh` (empty stub), committed sample outputs (`samples/*`,
+  `uav_samples/geojson_merged.json`), `geojson_geometgries.txt` (duplicate of
+  `classes.txt`), a stale `.pid` file and `geojson_bridge.py.bak`.
+
+`api_client.py` (FUTURISED client) is **kept** as a library — it is the
+planned live-video ingestion path.
+
+### Changed — UAV video output is now GeoJSON (BREAKING)
+
+- Output renamed `<stem>_detections.json` → `<stem>_detections.geojson`; the
+  nested `frames[]` schema is replaced by an RFC-7946 FeatureCollection with
+  one Feature per emitted detection (geometry per `classes.txt`: Point /
+  LineString / Polygon with **closed rings**, a TELESTO requirement) and a
+  top-level `metadata` foreign member carrying the run parameters.
+- Feature properties mirror the UGV `geojson_bridge` schema (SimpleStyle
+  props, `category`, `source: "uav"`) plus `frame_index`, `timestamp_s`,
+  `class_id` and `coordinate_space: "pixel"`.
+- Defaults folded: `--model best.pt` (was `yolo11n-seg.pt` vs the runner's
+  `/app/best.pt`), `--confidence 0.5` (was 0.35 + a runner override hack).
+- `UAVPipeline` now **fails fast** when ultralytics is missing instead of
+  silently producing zero detections.
+- `process_video` decomposed (`_open_video`, `_detection_to_pixel_feature`,
+  `_build_feature_collection`, `_write_geojson`); per-track dedup semantics
+  unchanged.
+
+### Added — UAV
+
+- `--post-telesto` (default **off**) + `--telesto-base-url` / env
+  `TELESTO_BASE_URL`: after the run, PUT every feature to the TELESTO Map
+  Manager via `triffid_telesto.telesto_client`. Future-facing — only
+  meaningful once coordinates are geographic (post-3DGS).
+- `TestClassesTxtConsistency`: the in-code class/geometry/category tables are
+  asserted against `classes.txt`, so drift now fails the test suite.
+- Tests for pixel-feature building (incl. ring closure), the FeatureCollection
+  shape and the `--classes` parser.
+
+### Added — UGV periodic output & input-source selection
+
+- `geojson_bridge`: new params `publish_period_s` (default `5.0`) and
+  `output_dir` (default `/ws/samples`). Detections accumulate across frames
+  (spatially deduplicated); every period the set is either **PUT to the
+  TRIFFID mapping API** (`publish_to_api:=true` / `UGV_POST_API=1`) or
+  **snapshotted atomically** to `output_dir/ugv_detections.geojson`.
+  Per-frame ROS-topic + MQTT publishing is unchanged.
+- `run.sh`: `SOURCE=bag|live` env var and `./run.sh start --bag|--live`.
+  Bag mode replays `/ws/rosbag` as before; live mode skips playback and
+  defaults to the RealSense 435i topic set. New env vars `UGV_POST_API`,
+  `UGV_OUTPUT_DIR`, `UGV_PUBLISH_PERIOD`.
+- Launch file now passes `publish_to_api` / `publish_period_s` / `output_dir`
+  through to `geojson_bridge` (it previously ran on hardcoded defaults).
+- Unit tests: feature accumulation/merge, atomic snapshot writing, per-feature
+  API payload regression, dummy-detection class-name regression.
+
+### Fixed — UGV
+
+- `run.sh` passed `-p yolo_model:=/ws/best.pt` but the node declares
+  `model_path` — the weights override was **silently ignored**.
+- `_send_to_api` PUT an entire FeatureCollection; the TRIFFID mapping API
+  accepts one `{geometry, properties}` object per request. Now per-feature,
+  with a 5 s timeout.
+- `publish_to_api=true` spawned a **new thread per frame**; replaced by one
+  long-lived worker with a depth-1 drop-oldest queue.
+- `_transform_point` returned the untransformed camera-frame point on TF
+  failure, silently emitting wrong-frame coordinates; it now returns `None`
+  and the detection is skipped.
+- `_dummy_detection` used `'Water'` (capitalised) — broke category/colour
+  lookups against the lowercase ontology.
+- `geojson_bridge` `main()` dereferenced the node in `finally` even when the
+  constructor failed, masking the real exception.
+- 3-D NMS merge distance promoted to a parameter (`nms_merge_dist_m`,
+  default `0.5`).
+- Topic defaults unified on the bag-replay set (`/camera_front/...`) across
+  node, launch file and `run.sh` (three conventions previously coexisted).
+
+---
+
 ## [2.4.0] — 2026-06-21
 
 ### Changed — UAV Video Mode: geometry-aware output + per-track dedup

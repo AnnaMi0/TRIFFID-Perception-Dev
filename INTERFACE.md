@@ -49,15 +49,15 @@ All output timestamps are copied from the triggering RGB frame (rosbag sim time)
 
 | Topic | Message Type | Encoding | Expected Rate | Required |
 |---|---|---|---|---|
-| `/b2/camera/color/image_raw` | `sensor_msgs/msg/Image` | `bgr8` | ~15 Hz | Yes |
-| `/b2/camera/aligned_depth_to_color/image_raw` | `sensor_msgs/msg/Image` | `16UC1` (mm) | ~15 Hz | Yes |
-| `/b2/camera/color/camera_info` | `sensor_msgs/msg/CameraInfo` | — | ~15 Hz | Yes |
+| `/camera_front/raw_image` | `sensor_msgs/msg/Image` | `bgr8` | ~15 Hz | Yes |
+| `/camera_front/realsense_front/depth/image_rect_raw` | `sensor_msgs/msg/Image` | `16UC1` (mm) | ~15 Hz | Yes |
+| `/camera_front/camera_info` | `sensor_msgs/msg/CameraInfo` | — | ~15 Hz | Yes |
 | `/tf` | `tf2_msgs/msg/TFMessage` | — | — | Yes |
 | `/tf_static` | `tf2_msgs/msg/TFMessage` | — | Once | Yes |
 | `/fix` | `sensor_msgs/msg/NavSatFix` | — | ~0.4 Hz | Optional (GPS) |
 | `/dog_odom` | `nav_msgs/msg/Odometry` | — | ~500 Hz | Optional (heading) |
 
-> **Note**: Image and CameraInfo topic names are configurable via ROS parameters (`rgb_image_topic`, `depth_image_topic`, `camera_info_topic`). The defaults above use the `/b2/camera/` namespace. A single `CameraInfo` topic provides shared intrinsics for both RGB and depth (pixel-aligned camera).
+> **Note**: Image and CameraInfo topic names are configurable via ROS parameters (`rgb_image_topic`, `depth_image_topic`, `camera_info_topic`). The defaults above are the rosbag-replay set; `run.sh start --live` switches to the RealSense 435i set (`/camera_front_435i/realsense_front_435i/...`). A single `CameraInfo` topic provides shared intrinsics for both RGB and depth (pixel-aligned camera).
 
 ---
 
@@ -244,6 +244,20 @@ mosquitto_sub -h <robot-ip> -t 'ugv/detections/front/geojson'
 
 The `collect_samples.py` script also captures an MQTT trace during sampling, saving every received message to `mqtt_trace.jsonl` — one complete FeatureCollection JSON object per line (JSONL format), suitable for replaying or post-processing.
 
+### Periodic Disk Snapshot / API Upload
+
+In addition to the per-frame ROS + MQTT publishing above, `geojson_bridge`
+accumulates the deduplicated feature set across frames and flushes it every
+`publish_period_s` seconds (default `5.0`):
+
+| Mode | Trigger | Behaviour |
+|---|---|---|
+| Disk snapshot (default) | `publish_to_api:=false` | Atomic write of the full FeatureCollection to `output_dir/ugv_detections.geojson` (default `/ws/samples`, i.e. `./samples/` on the host). Each snapshot supersedes the previous one. |
+| API upload | `publish_to_api:=true` (`UGV_POST_API=1` via `run.sh`) | One HTTP `PUT` per feature to `api_url`, body `{"geometry": …, "properties": …}` — the TRIFFID mapping API accepts single features, not FeatureCollections. Uploads run on a single background worker with a 5 s timeout. |
+
+Accumulation is bounded by the same spatial dedup used per frame
+(`dedup_radius_m`, same-class within the radius → highest confidence kept).
+
 ---
 
 ## 7. Class List (63 classes)
@@ -406,6 +420,7 @@ Units: **metres**.
 | 1.9 | 2026-03-24 | **Renamed** `gnss_altitude_m` property to `ellipsoidal_alt_m` to clarify it is WGS-84 ellipsoidal height (not geoid/MSL); `run.sh record` now records subscribed input topics alongside output topics |
 | 2.0 | 2026-04-13 | **BREAKING — Pixel-aligned RGB-D refactor**: replaced cross-camera depth–RGB fusion with pixel-aligned depth pipeline; removed 4 static TF publishers from launch (`f_oc_link`, `f_dc_link`, `f_depth_frame`, `f_depth_optical_frame`); camera frame now read dynamically from `CameraInfo.header.frame_id`; subscribed topics changed from `/camera_front/*` to configurable `/b2/camera/*` topics; removed `depth_grid_step_u/v` parameters, added `rgb_image_topic`, `depth_image_topic`, `camera_info_topic` parameters; single shared `CameraInfo` replaces dual RGB+depth `CameraInfo`; back-projection now in camera_optical_frame convention directly (no body↔optical conversion); `_bbox_to_3d_corners` takes explicit intrinsics; ROS distro updated from Humble to Jazzy; unit tests updated (164, was 182) |
 | 2.1 | 2026-04-13 | **GeoJSON field alignment**: renamed `ellipsoidal_alt_m` (UGV) and `gnss_altitude_m` (UAV) to unified `altitude_m` across both modules; added `triffid_telesto` package with `TelestoClient` (CRUD for Map Manager API) and MQTT→TELESTO bridge; observer sync API support |
+| 3.0 | 2026-07-17 | **Periodic output**: `geojson_bridge` accumulates deduplicated features and every `publish_period_s` (new param, 5.0) either writes an atomic GeoJSON snapshot to `output_dir` (new param) or PUTs **one feature per request** to the mapping API (fixes the previous whole-FeatureCollection PUT); per-frame ROS/MQTT publishing unchanged. Subscribed topic defaults changed to the rosbag-replay set (`/camera_front/...`); `run.sh start --bag\|--live` selects the input source. New `nms_merge_dist_m` param. UAV module is now video-only with pixel-space GeoJSON output (no MQTT) — see `src/triffid_uav_perception/README.md`. |
 
 ---
 

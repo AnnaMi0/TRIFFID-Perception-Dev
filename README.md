@@ -1,11 +1,11 @@
 # TRIFFID Perception
 
-Perception pipelines for the TRIFFID project — covering both **UGV** (ground robot) and **UAV** (DJI M30T drone) platforms, with a unified MQTT→TELESTO bridge for fusing and publishing merged detections.
+Perception pipelines for the TRIFFID project — covering both **UGV** (ground robot) and **UAV** (drone) platforms, with a MQTT→TELESTO bridge for publishing UGV detections to the backend.
 
 | Platform | Package | Runtime | Output |
 |----------|---------|---------|--------|
-| UGV | `triffid_ugv_perception` | ROS 2 Humble + Docker (GPU) | ROS 2 topics + MQTT + TELESTO |
-| UAV | `triffid_uav_perception` | Pure Python + Docker (CPU) | MQTT + GeoJSON files |
+| UGV | `triffid_ugv_perception` | ROS 2 Humble + Docker (GPU) | ROS 2 topics + MQTT + periodic GeoJSON snapshot / API PUT |
+| UAV | `triffid_uav_perception` | Pure Python + Docker (GPU/CPU) | Pixel-space GeoJSON per video (for 3DGS raycasting) |
 | Bridge | `triffid_telesto` | Pure Python (host or container) | TELESTO Map Manager API |
 
 For UAV-specific documentation see [src/triffid_uav_perception/README.md](src/triffid_uav_perception/README.md).
@@ -41,41 +41,43 @@ Uses a pixel-aligned RGB-D camera (Intel RealSense with depth aligned to colour,
 ## Architecture Overview
 
 ```
- ┌──────────────────────────────┐    ┌──────────────────────────┐
- │  Intel RealSense (RGB-D)     │    │  UAV (DJI M30T)          │
- │  Rosbag: /b2/camera/*        │    │  uav_node.py (Python)    │
- │  Live 435i:                  │    │  YOLO → GPS projection   │
- │  /camera_front_435i/*/       │    │  → GeoJSON               │
- └──────────────┬───────────────┘    └────────────┬─────────────┘
-                │                                  │
-                ▼                                  │
- ┌─────────────────────────────────┐              │
- │         ugv_node                │              │
- │  1. YOLO on RGB → 2D bboxes     │              │
- │  2. Sample depth at det pixels  │              │
- │  3. Back-project → 3D optical   │              │
- │  4. TF → b2/base_link           │              │
- │  5. ByteTrack → ID              │              │
- │  6. Publish Detection3DArray    │              │
- └──────────┬──────────────────────┘              │
-            │                                     │
-            ▼                                     │
- ┌──────────────────────────────────┐             │
- │ geojson_bridge                   │             │
- │ Detection3D → GeoJSON (RFC 7946) │             │
- │ GPS + heading rotation           │             │
- │ Spatial dedup (3 m, same class)  │             │
- └──────────┬───────────────────────┘             │
-            │ MQTT: ugv/detections/front/geojson  │ MQTT: triffid/uav/geojson
-            │                                     │
-            ▼                                     ▼
+ ┌──────────────────────────────┐    ┌───────────────────────────────┐
+ │  Intel RealSense (RGB-D)     │    │  UAV video (offline file;     │
+ │  SOURCE=bag: /camera_front/* │    │  live FUTURISED stream later) │
+ │  SOURCE=live:                │    │  uav_node.py (Python)         │
+ │  /camera_front_435i/*/       │    │  YOLO + ByteTrack → boundary  │
+ └──────────────┬───────────────┘    │  pixels → pixel-space GeoJSON │
+                │                    └────────────┬──────────────────┘
+                ▼                                 │
+ ┌─────────────────────────────────┐              ▼
+ │         ugv_node                │   <video>_detections.geojson
+ │  1. YOLO on RGB → 2D bboxes     │   (pixel coords; coworker raycasts
+ │  2. Sample depth at det pixels  │    on 3DGS → real coordinates;
+ │  3. Back-project → 3D optical   │    --post-telesto upload optional,
+ │  4. TF → b2/base_link           │    off by default)
+ │  5. ByteTrack → ID              │
+ │  6. Publish Detection3DArray    │
+ └──────────┬──────────────────────┘
+            │
+            ▼
+ ┌──────────────────────────────────┐
+ │ geojson_bridge                   │
+ │ Detection3D → GeoJSON (RFC 7946) │
+ │ GPS + heading rotation           │
+ │ Spatial dedup (3 m, same class)  │
+ │ Periodic flush (5 s):            │──→ ./samples/ugv_detections.geojson
+ │   disk snapshot OR API PUT       │     (or per-feature PUT to the API)
+ └──────────┬───────────────────────┘
+            │ MQTT: ugv/detections/front/geojson (per frame)
+            ▼
  ┌─────────────────────────────────────────────────────┐
  │  bridge.py  (MQTT → TELESTO)                        │
  │  • normalise class names → lowercase                │
- │  • merge UGV + UAV FeatureCollections               │
  │  • cross-platform dedup (10 m, same class,          │
  │    keep highest confidence)                         │
  │  • sync to TELESTO every 2 s (smart PUT/PATCH/DEL)  │
+ │  (still subscribes to triffid/uav/geojson, but the  │
+ │   UAV pipeline no longer publishes MQTT)            │
  └─────────────────────┬───────────────────────────────┘
                        │ HTTPS
                        ▼
@@ -211,11 +213,12 @@ The core processing runs on every RGB frame in `rgb_callback`:
 | `model_path` | `/ws/best.pt` | YOLO model weights |
 | `confidence_threshold` | `0.35` | Minimum detection confidence |
 | `target_frame` | `b2/base_link` | Output frame for 3D positions |
-| `rgb_image_topic` | `/b2/camera/color/image_raw` | RGB image topic |
-| `depth_image_topic` | `/b2/camera/aligned_depth_to_color/image_raw` | Depth image topic |
-| `camera_info_topic` | `/b2/camera/color/camera_info` | CameraInfo topic |
+| `rgb_image_topic` | `/camera_front/raw_image` | RGB image topic (bag-replay set; run.sh switches per `SOURCE`) |
+| `depth_image_topic` | `/camera_front/realsense_front/depth/image_rect_raw` | Depth image topic |
+| `camera_info_topic` | `/camera_front/camera_info` | CameraInfo topic |
 | `use_dummy_detections` | `false` | Bypass YOLO with a full-image dummy bbox |
 | `yolo_imgsz` | `1280` | YOLO input resolution (pixels) |
+| `nms_merge_dist_m` | `0.5` | 3-D NMS merge distance (m) for duplicate suppression |
 | `tracker_iou_threshold` | `0.30` | High-confidence IoU threshold |
 | `tracker_iou_threshold_low` | `0.15` | Low-confidence IoU threshold |
 | `tracker_conf_high` | `0.40` | Confidence split for two-pass matching |
@@ -228,14 +231,22 @@ The core processing runs on every RGB frame in `rgb_callback`:
 | Parameter | Default | Description |
 |---|---|---|
 | `api_url` | `https://crispres.com/...` | TRIFFID mapping API endpoint |
-| `publish_to_api` | `false` | Enable HTTP PUT to the API |
+| `publish_to_api` | `false` | `true` = periodic per-feature PUT to the API; `false` = periodic GeoJSON snapshot to `output_dir` |
+| `publish_period_s` | `5.0` | Seconds between periodic flushes (API PUT or disk snapshot) |
+| `output_dir` | `/ws/samples` | Snapshot directory (`ugv_detections.geojson`, written atomically) |
 | `gps_origin_lat` | `0.0` | GPS origin latitude (or auto from `/fix`) |
 | `gps_origin_lon` | `0.0` | GPS origin longitude |
-| `mqtt_enabled` | `true` | Enable MQTT publishing |
+| `mqtt_enabled` | `true` | Enable MQTT publishing (per frame, feeds the TELESTO bridge) |
 | `mqtt_host` | `localhost` | MQTT broker hostname |
 | `mqtt_port` | `1883` | MQTT broker port |
 | `mqtt_topic` | `ugv/detections/front/geojson` | MQTT output topic |
-| `dedup_radius_m` | `3.0` | Spatial dedup radius (m); same-class features within this distance are merged, highest confidence kept |
+| `dedup_radius_m` | `3.0` | Spatial dedup radius (m); same-class features within this distance are merged, highest confidence kept (also bounds the periodic accumulation) |
+
+The ROS-topic and MQTT publishes stay **per frame**. The API/disk path is
+**periodic**: features accumulate across frames (deduplicated spatially) and
+the whole set is flushed every `publish_period_s` — one `{geometry,
+properties}` PUT per feature when `publish_to_api` is true, otherwise an
+atomic snapshot to `output_dir/ugv_detections.geojson`.
 
 ---
 
@@ -362,61 +373,65 @@ The all-in-one `run.sh` wraps Docker and launches the full stack:
 
 ```bash
 cd ~/hua_ws
-./run.sh build           # Build Docker image + colcon workspace
-./run.sh start           # Launch ugv_node + geojson_bridge + mosquitto + TELESTO bridge + rosbag
-./run.sh stop            # Stop everything
-./run.sh restart         # stop + start
-./run.sh logs            # Tail all node logs (ugv, geojson, bridge, mosquitto)
-./run.sh sample [SEC]    # Collect output samples + merged GeoJSON (default: 15 s)
-./run.sh test            # Run integration test (30 s timeout)
-./run.sh unit            # Run UGV unit tests (host, no Docker)
-./run.sh shell           # Open a bash shell in the container
-./run.sh status          # Check running processes + topic list
-./run.sh camtest         # Grab one frame from the live RealSense 435i
-./run.sh bridge-test     # Smoke-test the TELESTO bridge with mock UGV+UAV data
+./run.sh build             # Build Docker image + colcon workspace
+./run.sh start [--bag|--live]  # Launch ugv_node + geojson_bridge + mosquitto + TELESTO bridge (+ rosbag in bag mode)
+./run.sh stop              # Stop everything
+./run.sh restart [--bag|--live]  # stop + start
+./run.sh logs              # Tail all node logs (ugv, geojson, bridge, mosquitto)
+./run.sh sample [SEC]      # Collect output samples + merged GeoJSON (default: 15 s)
+./run.sh test              # Run integration test (30 s timeout, bag mode)
+./run.sh unit              # Run UGV unit tests (host, no Docker)
+./run.sh shell             # Open a bash shell in the container
+./run.sh status            # Check running processes + topic list
+./run.sh camtest           # Grab one frame from the live RealSense 435i
+./run.sh bridge-test       # Smoke-test the TELESTO bridge with mock data
 ```
 
 ### Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
+| `SOURCE` | `bag` | Input source: `bag` replays `/ws/rosbag`, `live` skips playback and uses the RealSense 435i topics (`start --bag/--live` overrides) |
 | `BAG_RATE` | `1.0` | Rosbag playback rate |
 | `BAG_START` | `0` | Skip this many seconds at the start of the bag |
 | `YOLO_IMGSZ` | `1280` | YOLO inference resolution |
 | `TIMEOUT` | `30` | Integration test timeout (seconds) |
 | `MQTT_PORT` | `1883` | Mosquitto broker port — override if 1883 is taken on this machine |
+| `UGV_POST_API` | `0` | `1` = geojson_bridge PUTs the accumulated features to the mapping API every period (instead of disk snapshots) |
+| `UGV_OUTPUT_DIR` | `/ws/samples` | Snapshot directory inside the container (→ `./samples/` on the host) |
+| `UGV_PUBLISH_PERIOD` | `5.0` | Seconds between periodic flushes |
 | `TELESTO_BASE_URL` | *(built-in)* | Override TELESTO Map Manager endpoint |
 | `TELESTO_OBSERVER_URL` | *(built-in)* | Override TELESTO Observer endpoint |
-| `RGB_TOPIC` | *(empty)* | Override color image topic for `ugv_node` |
-| `DEPTH_TOPIC` | *(empty)* | Override depth image topic for `ugv_node` |
-| `CAMERA_INFO_TOPIC` | *(empty)* | Override CameraInfo topic for `ugv_node` |
+| `RGB_TOPIC` | *(per `SOURCE`)* | Override color image topic for `ugv_node` |
+| `DEPTH_TOPIC` | *(per `SOURCE`)* | Override depth image topic for `ugv_node` |
+| `CAMERA_INFO_TOPIC` | *(per `SOURCE`)* | Override CameraInfo topic for `ugv_node` |
 | `CAMTEST_RGB_TOPIC` | `/camera_front_435i/.../color/image_raw` | Color topic for `camtest` only |
 | `CAMTEST_DEPTH_TOPIC` | `/camera_front_435i/.../depth/image_rect_raw` | Depth topic for `camtest` only |
 
-> `RGB_TOPIC`/`DEPTH_TOPIC`/`CAMERA_INFO_TOPIC` control what `ugv_node` subscribes to.
-> `CAMTEST_RGB_TOPIC`/`CAMTEST_DEPTH_TOPIC` are separate — they default to the live 435i topics and are not affected by rosbag replay overrides in the shell environment.
+> `RGB_TOPIC`/`DEPTH_TOPIC`/`CAMERA_INFO_TOPIC` override whichever topic set
+> `SOURCE` selects. `CAMTEST_*` are separate and always default to the live
+> 435i topics.
+
+### Rosbag Mode (default)
+
+```bash
+./run.sh start           # /camera_front/* replay topics, plays rosbag automatically
+./run.sh sample          # saves frames, detections, GeoJSON, MQTT trace to ./samples/
+./run.sh test            # full integration test
+# GeoJSON snapshots accumulate in ./samples/ugv_detections.geojson every 5 s
+```
 
 ### Live Camera Mode — RealSense D435i
-
-When the partner connects the D435i (camera topics appear as `/camera_front_435i/...`):
 
 ```bash
 # Quick sanity check — saves samples/camtest_color.png + camtest_depth.png
 ./run.sh camtest
 
-# Full pipeline with live camera
-RGB_TOPIC=/camera_front_435i/realsense_front_435i/color/image_raw \
-DEPTH_TOPIC=/camera_front_435i/realsense_front_435i/depth/image_rect_raw \
-CAMERA_INFO_TOPIC=/camera_front_435i/realsense_front_435i/color/camera_info \
-./run.sh start
-```
+# Full pipeline with the live camera (435i topic set, no bag playback)
+./run.sh start --live
 
-### Rosbag Mode (default)
-
-```bash
-./run.sh start     # uses /b2/camera/* defaults, plays rosbag automatically
-./run.sh sample    # saves frames, detections, GeoJSON, MQTT trace to ./samples/
-./run.sh test      # full integration test
+# Periodically PUT detections to the mapping API instead of disk snapshots
+UGV_POST_API=1 ./run.sh start --live
 ```
 
 ### `sample` Output Files
@@ -505,9 +520,8 @@ hua_ws/
 ├── docker-compose.uav.yml      # UAV container (lightweight, no ROS2)
 ├── Dockerfile                  # UGV image: ROS2 Humble + CUDA + ultralytics
 ├── Dockerfile.uav              # UAV image: Python 3.10 + ultralytics
-├── run.sh                      # UGV all-in-one runner (build/start/stop/test/camtest/bridge-test)
-├── run_uav.sh                  # UAV all-in-one runner
-├── run_telesto.sh              # TELESTO bridge runner (stub)
+├── run.sh                      # UGV all-in-one runner (build/start [--bag|--live]/stop/test/...)
+├── run_uav.sh                  # UAV all-in-one runner (build/video/test/...)
 ├── docker_entrypoint.sh
 ├── cyclonedds.xml              # DDS tuning for large image fragments
 ├── classes.txt                 # 63-class ontology
@@ -528,27 +542,23 @@ hua_ws/
     │   │   └── collect_samples.py   # Output sample collector
     │   └── test/
     │       ├── integration_test.py  # 11-check end-to-end test
-    │       └── test_unit.py         # 164 unit tests
+    │       └── test_unit.py         # UGV unit tests
     │
-    ├── triffid_uav_perception/     # UAV perception (standalone Python, MQTT output)
+    ├── triffid_uav_perception/     # UAV perception (standalone Python, video → pixel GeoJSON)
     │   ├── requirements.txt
     │   ├── README.md
     │   ├── triffid_uav_perception/
-    │   │   ├── metadata.py          # DJI XMP metadata extraction
-    │   │   ├── geo.py               # Geo-projection (pixel → GPS)
-    │   │   ├── api_client.py        # FUTURISED API client
-    │   │   └── uav_node.py          # Pipeline + direct MQTT publish
+    │   │   ├── api_client.py        # FUTURISED API client (future live-video source)
+    │   │   └── uav_node.py          # Video pipeline: YOLO + tracking → pixel-space GeoJSON
     │   └── test/
-    │       └── test_unit.py         # 50 unit tests
+    │       └── test_unit.py         # UAV unit tests
     │
     └── triffid_telesto/            # MQTT→TELESTO bridge (pure Python)
         ├── telesto_client.py        # TelestoClient: GET/PUT/PATCH/DELETE + sync + observer
         ├── bridge.py                # Bridge: subscribe MQTT → normalise → dedup → sync
         ├── smoke_test.py            # End-to-end smoke test (mock UGV+UAV data)
-        └── test_telesto.py          # 38 unit tests (client, sync, merge, dedup, normalisation)
+        └── test_telesto.py          # Telesto unit tests (client, sync, merge, dedup)
 ```
-
-**Test counts:** 164 UGV + 50 UAV + 38 Telesto = **252 total**
 
 ---
 
