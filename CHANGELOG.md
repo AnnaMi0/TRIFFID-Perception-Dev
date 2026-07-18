@@ -86,6 +86,19 @@ planned live-video ingestion path.
   `--api-download-dir` (mirroring the removed mode's flags); `--post-telesto`
   applies per downloaded video. The `video` positional argument is now
   optional — exactly one of `video` or `--poll-api` is required.
+- **SRT telemetry sidecar** (`srt_metadata.py`, stdlib-only): FUTURISED
+  confirmed video arrives as MP4 + a DJI-style `.SRT` metadata file. The
+  SRT is parsed (both known DJI flavours: modern bracketed
+  `FrameCnt`/`[latitude: …]`/`[gb_yaw: …]` and legacy `GPS(lon,lat,alt)`),
+  indexed by frame number (nearest-timestamp fallback), and joined to
+  each emitted feature as camera-pose properties: `drone_latitude`,
+  `drone_longitude`, `drone_altitude_m`, `drone_rel_altitude_m`,
+  `gimbal_yaw/pitch/roll` — the raycast's camera half; detection geometry
+  stays pixel-space. `--srt PATH` overrides the `<video-stem>.srt`
+  auto-detect; collection metadata records `srt_file`/`srt_frames`.
+  `--poll-api` also downloads `.SRT` uploads so sidecar pairing works by
+  basename. Validated against synthetic SRTs of both formats (no real
+  FUTURISED SRT exists yet) plus a full campus-video end-to-end run.
 
 ### Added — UGV periodic output & input-source selection
 

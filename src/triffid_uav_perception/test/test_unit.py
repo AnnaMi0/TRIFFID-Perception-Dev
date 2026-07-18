@@ -27,6 +27,12 @@ from triffid_uav_perception.uav_node import (
     _parse_class_filter,
     _poll_api_video_once,
 )
+from triffid_uav_perception.srt_metadata import (
+    SrtFrameMeta,
+    SrtIndex,
+    find_sidecar_srt,
+    parse_srt,
+)
 from triffid_uav_perception.api_client import (
     FuturisedClient,
     MediaFile,
@@ -536,6 +542,176 @@ class TestDownloadImage:
         assert 'abc' in client._seen_ids
 
 
+# ═══════════════════════════════════════════════════════════════════
+#  SRT telemetry tests
+# ═══════════════════════════════════════════════════════════════════
+
+_MODERN_SRT = """\
+1
+00:00:00,000 --> 00:00:00,033
+<font size="28">FrameCnt: 1, DiffTime: 33ms
+2026-07-17 12:00:00.123
+[iso: 100] [shutter: 1/1000] [fnum: 2.8]
+[latitude: 49.726349] [longitude: 13.350951]
+[rel_alt: 36.280 abs_alt: 431.531]
+[gb_yaw: 84.1 gb_pitch: -24.5 gb_roll: 0.0]</font>
+
+2
+00:00:00,033 --> 00:00:00,066
+<font size="28">FrameCnt: 2, DiffTime: 33ms
+2026-07-17 12:00:00.156
+[latitude: 49.726360] [longitude: 13.350970]
+[rel_alt: 36.300 abs_alt: 431.551]
+[gb_yaw: 84.2 gb_pitch: -24.6 gb_roll: 0.1]</font>
+"""
+
+_LEGACY_SRT = """\
+1
+00:00:00,000 --> 00:00:01,000
+GPS(13.350951,49.726349,431.5) BAROMETER:36.2
+H 36.2m
+
+2
+00:00:01,000 --> 00:00:02,000
+GPS(13.350970,49.726360,431.6) BAROMETER:36.3
+H 36.3m
+"""
+
+
+class TestSrtParsing:
+
+    def test_modern_format(self):
+        records = parse_srt(_MODERN_SRT)
+        assert len(records) == 2
+        r = records[0]
+        # DJI FrameCnt is 1-based → 0-based cv2 frame index
+        assert r.frame_index == 0
+        assert r.timestamp_s == 0.0
+        assert r.lat == pytest.approx(49.726349)
+        assert r.lon == pytest.approx(13.350951)
+        assert r.abs_alt == pytest.approx(431.531)
+        assert r.rel_alt == pytest.approx(36.280)
+        assert r.gimbal_yaw == pytest.approx(84.1)
+        assert r.gimbal_pitch == pytest.approx(-24.5)
+        assert r.gimbal_roll == pytest.approx(0.0)
+        assert records[1].frame_index == 1
+        assert records[1].timestamp_s == pytest.approx(0.033)
+
+    def test_legacy_format(self):
+        records = parse_srt(_LEGACY_SRT)
+        assert len(records) == 2
+        r = records[0]
+        # GPS() order is (lon, lat, alt)
+        assert r.lat == pytest.approx(49.726349)
+        assert r.lon == pytest.approx(13.350951)
+        assert r.abs_alt == pytest.approx(431.5)
+        assert r.rel_alt == pytest.approx(36.2)
+        assert r.gimbal_yaw is None       # legacy format has no gimbal
+
+    def test_malformed_blocks_skipped(self):
+        text = _MODERN_SRT + """
+99
+not a timecode line
+[latitude: 1.0]
+
+100
+00:00:09,900 --> 00:00:09,933
+Subtitle text with no telemetry at all
+"""
+        records = parse_srt(text)
+        assert len(records) == 2          # only the two valid modern blocks
+
+    def test_empty(self):
+        assert parse_srt('') == []
+
+
+class TestSrtIndex:
+
+    def test_exact_frame_hit(self):
+        idx = SrtIndex(parse_srt(_MODERN_SRT))
+        assert idx.at(1).lat == pytest.approx(49.726360)
+
+    def test_nearest_time_fallback(self):
+        # Legacy 1-block-per-second SRT: frame 45 at ~1.5s → nearest is
+        # the block starting at 1.0s.
+        idx = SrtIndex(parse_srt(_LEGACY_SRT))
+        meta = idx.at(45, timestamp_s=1.5)
+        assert meta is not None
+        assert meta.rel_alt == pytest.approx(36.3)
+
+    def test_miss_without_timestamp(self):
+        idx = SrtIndex(parse_srt(_MODERN_SRT))
+        assert idx.at(999) is None
+
+    def test_empty_index(self):
+        idx = SrtIndex([])
+        assert len(idx) == 0
+        assert idx.at(0, timestamp_s=0.0) is None
+
+
+class TestSrtSidecar:
+
+    def test_finds_by_stem(self, tmp_path):
+        video = tmp_path / 'flight.mp4'
+        video.write_bytes(b'')
+        (tmp_path / 'flight.srt').write_text(_MODERN_SRT)
+        assert find_sidecar_srt(video) == tmp_path / 'flight.srt'
+
+    def test_finds_uppercase(self, tmp_path):
+        video = tmp_path / 'flight.mp4'
+        video.write_bytes(b'')
+        (tmp_path / 'flight.SRT').write_text(_MODERN_SRT)
+        assert find_sidecar_srt(video) == tmp_path / 'flight.SRT'
+
+    def test_none_when_absent(self, tmp_path):
+        video = tmp_path / 'flight.mp4'
+        video.write_bytes(b'')
+        assert find_sidecar_srt(video) is None
+
+
+class TestSrtFeatureProps:
+
+    def test_telemetry_attached(self):
+        meta = SrtFrameMeta(
+            frame_index=30, timestamp_s=1.0,
+            lat=49.726349, lon=13.350951, abs_alt=431.5, rel_alt=36.2,
+            gimbal_yaw=84.1, gimbal_pitch=-24.5, gimbal_roll=0.0,
+        )
+        feat = _detection_to_pixel_feature(
+            _det('Point', [[5.0, 5.0]], 23, 'citizen'), 30, 1.0,
+            frame_meta=meta,
+        )
+        props = feat['properties']
+        assert props['drone_latitude'] == pytest.approx(49.726349)
+        assert props['drone_longitude'] == pytest.approx(13.350951)
+        assert props['drone_altitude_m'] == pytest.approx(431.5)
+        assert props['drone_rel_altitude_m'] == pytest.approx(36.2)
+        assert props['gimbal_yaw'] == pytest.approx(84.1)
+        assert props['gimbal_pitch'] == pytest.approx(-24.5)
+        assert props['gimbal_roll'] == pytest.approx(0.0)
+        # Pixel geometry semantics unchanged
+        assert feat['geometry'] == {'type': 'Point', 'coordinates': [5.0, 5.0]}
+        assert props['coordinate_space'] == 'pixel'
+
+    def test_partial_telemetry_only_present_fields(self):
+        meta = SrtFrameMeta(frame_index=0, timestamp_s=0.0,
+                            lat=49.7, lon=13.3)   # no altitude, no gimbal
+        feat = _detection_to_pixel_feature(
+            _det('Point', [[1.0, 1.0]], 23, 'citizen'), 0, 0.0,
+            frame_meta=meta,
+        )
+        props = feat['properties']
+        assert props['drone_latitude'] == pytest.approx(49.7)
+        assert 'drone_altitude_m' not in props
+        assert 'gimbal_yaw' not in props
+
+    def test_no_meta_no_props(self):
+        feat = _detection_to_pixel_feature(
+            _det('Point', [[1.0, 1.0]], 23, 'citizen'), 0, 0.0,
+        )
+        assert 'drone_latitude' not in feat['properties']
+
+
 class TestPollApiVideoOnce:
     """PoC: FUTURISED-sourced video polling (_poll_api_video_once)."""
 
@@ -554,11 +730,31 @@ class TestPollApiVideoOnce:
 
         assert n == 2
         client.poll_new_images.assert_called_once_with(
-            camera_filter='Wide', extensions={'.MP4', '.MOV'},
+            camera_filter='Wide', extensions={'.MP4', '.MOV', '.SRT'},
         )
         assert pipeline.process_video.call_count == 2
         pipeline.process_video.assert_any_call(
             'a.mp4', output_path='/out', stride=5, tracker='bytetrack.yaml',
+        )
+
+    def test_srt_downloads_are_not_processed_as_videos(self):
+        client = MagicMock()
+        client.poll_new_images.return_value = [
+            Path('a.mp4'), Path('a.SRT'), Path('b.srt'),
+        ]
+        pipeline = MagicMock()
+        pipeline.process_video.return_value = {
+            'type': 'FeatureCollection', 'metadata': {}, 'features': [],
+        }
+
+        n = _poll_api_video_once(pipeline, client, camera='Wide',
+                                 output_path=None)
+
+        # The SRTs land on disk for sidecar pairing but only the video
+        # is run through the pipeline.
+        assert n == 1
+        pipeline.process_video.assert_called_once_with(
+            'a.mp4', output_path=None,
         )
 
     def test_no_new_videos_is_a_noop(self):

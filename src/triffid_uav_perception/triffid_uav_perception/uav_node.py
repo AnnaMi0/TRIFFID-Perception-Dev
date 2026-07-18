@@ -41,6 +41,7 @@ import cv2
 import numpy as np
 
 from triffid_uav_perception.api_client import FuturisedClient
+from triffid_uav_perception.srt_metadata import SrtIndex, find_sidecar_srt
 
 try:
     from ultralytics import YOLO
@@ -330,7 +331,8 @@ def _boundary_points(contour_xy, geometry_type: str, class_id: int,
 
 
 def _detection_to_pixel_feature(det: dict, frame_index: int,
-                                timestamp_s: float) -> dict:
+                                timestamp_s: float,
+                                frame_meta=None) -> dict:
     """Convert one tracked detection into a pixel-space GeoJSON Feature.
 
     The geometry is a **bag of independent sample points** for raycasting,
@@ -344,6 +346,12 @@ def _detection_to_pixel_feature(det: dict, frame_index: int,
     does not describe the shape of ``geometry`` here.
 
     Coordinates are ``[x, y]`` pixels in the original frame resolution.
+
+    When ``frame_meta`` (an ``SrtFrameMeta`` from the sidecar SRT) is
+    given, the *drone/camera* telemetry for this frame is attached as
+    ``drone_*`` / ``gimbal_*`` properties — these describe where the
+    camera was, not where the detection is, and are meant as input for
+    the downstream raycast.
 
     Properties otherwise mirror the UGV geojson_bridge feature schema so
     both platforms render consistently on the TELESTO map.
@@ -379,6 +387,19 @@ def _detection_to_pixel_feature(det: dict, frame_index: int,
             "marker-symbol": _CLASS_SYMBOLS.get(label, 'marker'),
         },
     }
+
+    if frame_meta is not None:
+        props = feature["properties"]
+        telemetry = {
+            "drone_latitude": frame_meta.lat,
+            "drone_longitude": frame_meta.lon,
+            "drone_altitude_m": frame_meta.abs_alt,
+            "drone_rel_altitude_m": frame_meta.rel_alt,
+            "gimbal_yaw": frame_meta.gimbal_yaw,
+            "gimbal_pitch": frame_meta.gimbal_pitch,
+            "gimbal_roll": frame_meta.gimbal_roll,
+        }
+        props.update({k: v for k, v in telemetry.items() if v is not None})
 
     return feature
 
@@ -473,6 +494,7 @@ class UAVPipeline:
         tracker: str = 'bytetrack.yaml',
         sample_seconds: float = 1.0,
         classes: Optional[set] = None,
+        srt_path: Optional[str] = None,
     ) -> Optional[dict]:
         """Run detection + tracking over a video, emit pixel-space GeoJSON.
 
@@ -504,6 +526,10 @@ class UAVPipeline:
             id (0 = emit on every processed frame).
         classes : set of int/str, optional
             Allowlist of class ids and/or labels to keep (None = all).
+        srt_path : str, optional
+            DJI SRT telemetry sidecar. When None, ``<video-stem>.srt`` /
+            ``.SRT`` next to the video is auto-detected. Per-frame drone
+            position/gimbal telemetry is attached to each feature.
 
         Returns the FeatureCollection dict, or None on failure.
         """
@@ -512,6 +538,24 @@ class UAVPipeline:
             stride = 1
         if sample_seconds < 0:
             sample_seconds = 0.0
+
+        srt_file = Path(srt_path) if srt_path else find_sidecar_srt(video_path)
+        srt_index = None
+        if srt_file is not None:
+            try:
+                srt_index = SrtIndex.from_file(srt_file)
+                log.info(
+                    f'SRT telemetry: {srt_file} ({len(srt_index)} frames)'
+                )
+                if len(srt_index) == 0:
+                    log.warning('SRT contained no parsable telemetry.')
+                    srt_index = None
+            except OSError as e:
+                log.warning(f'Could not read SRT {srt_file}: {e}')
+                srt_index = None
+        else:
+            log.info('No SRT telemetry sidecar found — features will carry '
+                     'pixel coordinates only.')
 
         opened = _open_video(video_path)
         if opened is None:
@@ -546,6 +590,10 @@ class UAVPipeline:
                 processed += 1
 
                 timestamp_s = round(frame_idx / fps, 3)
+                frame_meta = (
+                    srt_index.at(frame_idx, timestamp_s)
+                    if srt_index is not None else None
+                )
                 for det in detections:
                     if classes is not None and not (
                         det['class_id'] in classes or det['label'] in classes
@@ -558,6 +606,7 @@ class UAVPipeline:
                             or timestamp_s - last >= sample_seconds):
                         features.append(_detection_to_pixel_feature(
                             det, frame_idx, timestamp_s,
+                            frame_meta=frame_meta,
                         ))
                         if tid >= 0:
                             last_emit[tid] = timestamp_s
@@ -591,6 +640,8 @@ class UAVPipeline:
                 else 'all'
             ),
             'geometry_source': 'classes.txt',
+            'srt_file': srt_file.name if srt_index is not None else None,
+            'srt_frames': len(srt_index) if srt_index is not None else 0,
             'processed_frames': processed,
             'total_detections': len(features),
             'coordinate_space': (
@@ -699,20 +750,29 @@ def _poll_api_video_once(pipeline: UAVPipeline, client: FuturisedClient,
                          **video_kwargs) -> int:
     """One poll+download+process pass. Returns the number of videos processed.
 
+    ``.SRT`` sidecars are polled alongside the videos: they download into
+    the same directory, where ``process_video``'s ``find_sidecar_srt``
+    pairs them with their MP4 by matching basename. PoC limitation: if an
+    SRT upload appears only *after* its MP4 was already processed, the
+    video is not reprocessed.
+
     Split out from the poll loop so it's unit-testable without mocking
     ``time.sleep``/``KeyboardInterrupt``.
     """
-    new_videos = client.poll_new_images(
-        camera_filter=camera, extensions={'.MP4', '.MOV'},
+    new_files = client.poll_new_images(
+        camera_filter=camera, extensions={'.MP4', '.MOV', '.SRT'},
     )
+    new_videos = [p for p in new_files if p.suffix.upper() != '.SRT']
+    processed = 0
     for video_path in new_videos:
         log.info(f'Processing downloaded video: {video_path}')
         collection = pipeline.process_video(
             str(video_path), output_path=output_path, **video_kwargs,
         )
+        processed += 1
         if collection is not None and post_telesto:
             _upload_to_telesto(collection, telesto_base_url)
-    return len(new_videos)
+    return processed
 
 
 def _poll_api_video(pipeline: UAVPipeline, client: FuturisedClient,
@@ -768,6 +828,11 @@ def main():
     parser.add_argument('--output', type=str, default=None,
                         help='Output directory for the GeoJSON '
                              '(default: next to the input video)')
+    parser.add_argument('--srt', type=str, default=None,
+                        help='DJI SRT telemetry sidecar for the input video '
+                             '(default: auto-detect <video-stem>.srt next '
+                             'to it). Attaches per-frame drone position/'
+                             'gimbal properties to each feature.')
     parser.add_argument('--post-telesto', action='store_true',
                         help='Upload the resulting FeatureCollection to the '
                              'TELESTO backend (default: off). Only meaningful '
@@ -870,6 +935,7 @@ def main():
         collection = pipeline.process_video(
             args.video,
             output_path=args.output or str(Path(args.video).parent),
+            srt_path=args.srt,
             **video_kwargs,
         )
     except KeyboardInterrupt:

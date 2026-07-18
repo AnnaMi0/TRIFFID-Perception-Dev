@@ -203,6 +203,7 @@ python -m triffid_uav_perception.uav_node --poll-api [options]   # PoC, see belo
 | `--sample-seconds` | `1.0` | Per-track emission throttle (`0` = off) |
 | `--classes` | *(all)* | Comma-separated class ids and/or labels |
 | `--output` | *(video dir)* | Output directory for the GeoJSON |
+| `--srt` | *(auto-detect)* | DJI SRT telemetry sidecar (default: `<video-stem>.srt` next to the video) |
 | `--post-telesto` | off | Upload the collection to TELESTO after each video |
 | `--telesto-base-url` | env `TELESTO_BASE_URL` / built-in | Backend override |
 | `--poll-api` | off | Poll FUTURISED for new video uploads instead of a local file (PoC — see below) |
@@ -213,6 +214,45 @@ python -m triffid_uav_perception.uav_node --poll-api [options]   # PoC, see belo
 | `-v` | | Debug logging |
 
 Exactly one of a positional `VIDEO` or `--poll-api` is required.
+
+## SRT Telemetry Sidecar
+
+FUTURISED delivers each drone video as an **MP4 + a sidecar `.SRT` file**
+carrying per-frame telemetry (DJI drones write one subtitle block per
+frame). When an SRT is available — `--srt path.srt`, or auto-detected as
+`<video-stem>.srt`/`.SRT` next to the video — the pipeline joins it to
+frames by frame number (nearest-timestamp fallback for lower-rate SRTs)
+and attaches the **drone/camera** telemetry to every emitted feature:
+
+| Property | Source (modern DJI SRT key) |
+|---|---|
+| `drone_latitude` / `drone_longitude` | `latitude` / `longitude` (or legacy `GPS(lon,lat,alt)`) |
+| `drone_altitude_m` | `abs_alt` |
+| `drone_rel_altitude_m` | `rel_alt` (or legacy `H <n>m`) |
+| `gimbal_yaw` / `gimbal_pitch` / `gimbal_roll` | `gb_yaw` / `gb_pitch` / `gb_roll` |
+
+These describe **where the camera was**, not where the detection is — the
+detection geometry stays pixel-space. Together they give the downstream
+3DGS raycast both halves of the problem: the pixel samples *and* the
+camera pose per frame. Only fields actually present in the SRT are
+attached; without an SRT the output is unchanged. The collection
+`metadata` records `srt_file` and `srt_frames`.
+
+Both known DJI SRT flavours are parsed (`srt_metadata.py`, stdlib-only):
+the modern bracketed format (`FrameCnt: N`, `[latitude: …] [gb_yaw: …]`,
+`<font>`-wrapped) and the legacy `GPS(lon,lat,alt)` format. Parsing is
+tolerant — unknown keys ignored, telemetry-free blocks skipped.
+**Caveat:** the parser is validated against synthetic samples of the two
+known formats; the real FUTURISED SRT hasn't been seen yet, so regexes
+may need a touch-up when the first real file arrives. Some DJI models
+embed telemetry as a subtitle stream *inside* the MP4 instead of a
+sidecar — extracting that needs ffmpeg (`ffmpeg -i in.mp4 -map 0:s:0
+out.srt`), which is not in the image; only sidecar files are handled.
+
+In `--poll-api` mode, `.SRT` files are polled and downloaded alongside
+`.MP4`/`.MOV` into the same directory, where sidecar auto-detection pairs
+them by basename. PoC limitation: an SRT that appears *after* its video
+was already processed does not trigger reprocessing.
 
 ## TELESTO Upload (optional)
 
