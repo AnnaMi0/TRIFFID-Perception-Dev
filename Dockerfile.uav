@@ -2,10 +2,13 @@ FROM python:3.10-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# System deps (OpenCV needs libgl)
+# System deps (OpenCV needs libgl; g++ is needed if mmcv falls back to
+# building from source because openmim can't find a prebuilt wheel for
+# this exact torch/CUDA combo)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libglib2.0-0 \
+    g++ \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -19,9 +22,29 @@ RUN pip install --no-cache-dir \
     torch==2.2.1 torchvision==0.17.1 \
     --index-url https://download.pytorch.org/whl/cu121
 
-# Python deps — install after torch so ultralytics reuses the CUDA build
+# Python deps — install after torch so ultralytics/mmcv reuse the CUDA build
 COPY src/triffid_uav_perception/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
+
+# openmim in its own pip invocation, deliberately separate from the
+# requirements.txt install above: openmim drags in a pile of unrelated
+# heavy deps (openxlab/opendatalab/aliyun SDK/pandas/...) whose own numpy
+# constraints fight requirements.txt's `numpy<2` pin if resolved together,
+# sending pip's resolver into a multi-hour backtracking search. Installing
+# it separately means pip never has to jointly satisfy both dependency sets.
+RUN pip install --no-cache-dir openmim
+
+# mmcv ships prebuilt wheels per torch/CUDA version (openmim resolves the
+# right one) rather than being pip-installable directly — needed for the
+# default SegFormer backend.
+RUN mim install --no-cache-dir \
+    mmengine "mmcv>=2.0.0,<2.2.0" mmsegmentation
+
+# mmseg's utils.tokenizer (imported unconditionally by mmseg.models, even
+# though it's only used by CLIP-style backbones we don't use) needs these
+# but mmsegmentation doesn't declare them — without them `import mmseg.apis`
+# fails outright.
+RUN pip install --no-cache-dir ftfy regex
 
 # Source code is bind-mounted at runtime via docker-compose
 # (so edits on host take effect immediately)

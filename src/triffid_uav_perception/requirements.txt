@@ -1,5 +1,17 @@
 numpy<2
 opencv-python-headless
+pytest      # unit tests (run_uav.sh test)
+
+# Default backend: SegFormer-MiT-B4 semantic segmentation (mmsegmentation).
+# Deliberately NOT installed via this file — install these as separate,
+# later `pip`/`mim` invocations (never combined with the line above in one
+# resolve; see Dockerfile.uav for why):
+#   pip install -U openmim
+#   mim install mmengine "mmcv>=2.0.0,<2.2.0" mmsegmentation
+#   pip install ftfy regex   # mmseg.apis needs these but doesn't declare
+#                            # them (a CLIP-tokenizer import it never uses)
+
+# Legacy backend (--backend yolo): 63-class disaster-response YOLO-seg +
+# ByteTrack/BoT-SORT. Optional — only needed if you pass --backend yolo.
 ultralytics
 lapx        # ByteTrack/BoT-SORT association (ultralytics model.track)
-pytest      # unit tests (run_uav.sh test)

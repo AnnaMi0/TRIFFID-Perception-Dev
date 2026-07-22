@@ -23,8 +23,12 @@ services:
       - ./uav_data:/app/uav_data                                      # additional input media
       - ./uav_videos:/app/videos                                      # input videos
       - ./uav_samples:/app/samples                                    # output GeoJSON
-      - ./best.pt:/app/best.pt:ro                                     # YOLO model weights
+      - ./best.pt:/app/best.pt:ro                                     # YOLO model weights (--backend yolo)
       - ./classes.txt:/app/classes.txt:ro                             # class table (consistency test)
+      # SegFormer-MiT-B4 checkpoint (default backend) — uncomment once the
+      # fine-tuned .pth lands at the repo root; a missing bind-mount source
+      # makes docker compose fail to start.
+      # - ./segformer_mit_b4_groundcover.pth:/app/segformer_mit_b4_groundcover.pth:ro
 
     network_mode: host    # so --post-telesto can reach the network directly
     ipc: host

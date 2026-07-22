@@ -1,11 +1,24 @@
 # TRIFFID UAV Perception
 
 Standalone (no ROS2) drone-video perception pipeline: **video in, pixel-space
-GeoJSON out**. Runs the shared TRIFFID YOLO-seg model with persistent track
-IDs over a whole video, reduces every detection to a few boundary pixel
-points, and saves one GeoJSON FeatureCollection per video. A downstream
-consumer raycasts those pixel points against a **3D Gaussian Splatting
-(3DGS)** reconstruction to recover real-world coordinates.
+GeoJSON out**. Runs a perception model over a whole video, reduces every
+detection to a few boundary pixel points, and saves one GeoJSON
+FeatureCollection per video. A downstream consumer raycasts those pixel
+points against a **3D Gaussian Splatting (3DGS)** reconstruction to recover
+real-world coordinates.
+
+Two interchangeable model backends (`--backend`):
+
+- **`segformer`** (default) — SegFormer-MiT-B4 (mmsegmentation) semantic
+  segmentation over a ground-cover taxonomy (background + building /
+  tree / pavement / road). Semantic segmentation has no notion of
+  instance identity, so there's **no cross-frame tracking**: each
+  processed frame's per-class mask is split into per-frame instances via
+  connected-component labeling, and every detection is emitted (no
+  per-track dedup — there's no track to dedup on).
+- **`yolo`** — the legacy 63-class disaster-response YOLO-seg model with
+  persistent ByteTrack/BoT-SORT track IDs across frames, and per-track
+  emission throttling.
 
 > **v3.0.0**: the previous image-based geo-projection pipeline (DJI XMP
 > metadata, gimbal/GPS ray-casting, `--image/--batch/--watch/--poll-api`
@@ -33,9 +46,12 @@ consumer raycasts those pixel points against a **3D Gaussian Splatting
  ┌───────────────────────────────────────────────┐
  │ UAVPipeline.process_video()                   │
  │   every Nth frame:                            │
- │     YOLO-seg + ByteTrack (persistent IDs)     │
- │     per-track dedup (≤ 1 emission / second)   │
- │     boundary points per classes.txt geometry  │
+ │     segformer: SegFormer-MiT-B4 semantic seg  │
+ │       → per-class mask → connected components │
+ │       → per-frame instances (no tracking)     │
+ │     yolo: YOLO-seg + ByteTrack (persistent    │
+ │       IDs) → per-track dedup (≤1/second)      │
+ │     boundary points per geometry type         │
  │     → GeoJSON Feature (pixel coordinates)     │
  └───────────────────┬───────────────────────────┘
                      │ FeatureCollection
@@ -47,10 +63,18 @@ consumer raycasts those pixel points against a **3D Gaussian Splatting
                                geographic, i.e. after 3DGS raycasting)
 ```
 
-The model is the same 63-class disaster-response YOLOv11-seg used by the UGV
-pipeline (`best.pt` at the repo root). Class → geometry-type mapping comes
-from `classes.txt` (repo root), the single source of truth; the unit suite
-asserts the in-code tables match it.
+**`--backend segformer`** (default): SegFormer-MiT-B4, config at
+`triffid_uav_perception/configs/segformer_mit_b4_groundcover.py`, checkpoint
+fine-tuned on 5 ground-cover classes (background + building/tree/
+pavement/road — *not* the 63-class taxonomy below). The class-id→label
+mapping is read from the checkpoint's own `dataset_meta` when present,
+falling back to a built-in default (override with `--seg-classes` if it's
+wrong for your checkpoint).
+
+**`--backend yolo`**: the same 63-class disaster-response YOLOv11-seg used
+by the UGV pipeline (`best.pt` at the repo root). Class → geometry-type
+mapping comes from `classes.txt` (repo root), the single source of truth;
+the unit suite asserts the in-code tables match it.
 
 ## Quick Start (`run_uav.sh`)
 
@@ -58,9 +82,14 @@ asserts the in-code tables match it.
 # Build the Docker image (CUDA torch; falls back to CPU without a GPU)
 ./run_uav.sh build
 
-# Process a video (place it under ./uav_videos/), every 5th frame
+# Process a video (place it under ./uav_videos/), every 5th frame —
+# defaults to --backend segformer, needs segformer_mit_b4_groundcover.pth
+# at the repo root (see docker-compose.uav.yml for the bind mount)
 ./run_uav.sh video uav_videos/clip.mp4 5
 # → ./uav_samples/clip_detections.geojson
+
+# Legacy YOLO-seg backend instead
+BACKEND=yolo ./run_uav.sh video uav_videos/clip.mp4 5
 
 # Unit tests / shell / status / stop
 ./run_uav.sh test
@@ -73,16 +102,63 @@ Environment variables (see `./run_uav.sh help`):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MODEL` | `/app/best.pt` | YOLO model path inside the container |
+| `BACKEND` | `segformer` | `segformer` or `yolo` |
+| `MODEL` | `/app/segformer_mit_b4_groundcover.pth` (`/app/best.pt` if `BACKEND=yolo`) | Model checkpoint path inside the container |
 | `CONFIDENCE` | `0.5` | Detection confidence threshold |
-| `IMGSZ` | `1280` | YOLO input size |
-| `SAMPLE_SECONDS` | `1.0` | Min seconds between emissions of the same track id (`0` = every processed frame) |
-| `TRACKER` | `bytetrack.yaml` | Ultralytics tracker config (`botsort.yaml` alternative) |
+| `IMGSZ` | `1280` | YOLO input size, `BACKEND=yolo` only |
+| `SAMPLE_SECONDS` | `1.0` | Min seconds between emissions of the same track id, `BACKEND=yolo` only (`0` = every processed frame) |
+| `TRACKER` | `bytetrack.yaml` | Ultralytics tracker config, `BACKEND=yolo` only (`botsort.yaml` alternative) |
+| `SEG_CONFIG` | *(bundled config)* | mmseg config path, `BACKEND=segformer` only |
+| `SEG_DEVICE` | `auto` | `cuda:0` / `cpu` / `auto`, `BACKEND=segformer` only |
+| `SEG_CLASSES` | *(checkpoint or built-in default)* | Override class-id→label mapping, e.g. `"0:background,1:building,2:tree,3:pavement,4:road"` |
+| `SEG_MIN_AREA` | `96` | Min connected-component pixel area for a segformer blob to become a detection |
 | `CLASSES` | *(all)* | Comma-separated class ids/labels allowlist |
 | `POST_TELESTO` | `0` | `1` = upload the result to the TELESTO backend |
 | `TELESTO_BASE_URL` | *(built-in)* | TELESTO API base URL override |
 
 ## How It Works
+
+### `--backend segformer` (default)
+
+- Runs SegFormer-MiT-B4 (`mmseg.apis.inference_model`) per processed frame —
+  one class index per pixel, no instance identity.
+- Each non-background class's mask is split into per-frame instances via
+  8-connectivity connected-component labeling (`cv2.connectedComponents`);
+  blobs smaller than `--seg-min-area` px are dropped, as are blobs whose
+  mean per-pixel softmax confidence is below `--confidence`.
+- **No cross-frame tracking and no per-track dedup** — semantic
+  segmentation has nothing to track. Every processed frame's blobs are all
+  emitted; `id`/`properties.id` is synthesized per blob
+  (`"{frame_index}-{class_id}-{component_id}"`) so features stay unique
+  without implying persistent identity across frames.
+- All ground-cover classes are treated as large/irregular regions: boundary
+  points always come from the simplified 8–12 point contour
+  (`cv2.approxPolyDP`), never a 4-corner rect.
+- **Approximate geo-dedup** (`--geo-dedup-radius-m`, default `4.0`; see
+  `geo_dedup.py`): because there's no tracking, a static object visible
+  across many processed frames — the common case for survey footage that
+  revisits the same site — is independently re-detected in every one of
+  them (e.g. one building seen in 40 different processed frames = 40
+  detections). Genuinely collapsing that needs to know where a detection
+  *is*, not just its pixel position (the same building sits at a different
+  pixel location every frame as the drone moves), so this ray-casts each
+  detection's pixel centroid onto an assumed flat ground plane — using the
+  SRT sidecar's drone GPS/altitude/gimbal telemetry and a guessed camera
+  field of view (`--camera-hfov-deg`, default `70`) — then clusters
+  same-class detections within the radius and keeps only the
+  highest-confidence one. It's **approximate** (flat terrain, guessed FOV,
+  no laser-rangefinder depth) and only runs on features that carry SRT
+  telemetry; surviving features get `approx_ground_lon`/`approx_ground_lat`
+  properties recording where it thinks they are (clearly separate from the
+  pixel-space `geometry`, which never changes). Keep the radius
+  conservative — ground-cover classes like pavement/road/tree stands can
+  legitimately have multiple distinct patches within a few metres of each
+  other, unlike the discrete point objects (vehicles, people) this
+  technique was originally built for in the UGV pipeline. Set `<= 0` to
+  disable. Off by default for `--backend yolo`, which already dedups via
+  persistent track ids.
+
+### `--backend yolo` (legacy)
 
 - Runs the YOLO-seg model with ultralytics `model.track(persist=True)`, so
   **track IDs persist across frames** (ByteTrack by default).
@@ -186,6 +262,25 @@ raycasting samples, not a detection outline.
 everything else — the point count still follows `classes.txt` (see table
 above), it's just never packaged as an outline.
 
+The example above is `--backend yolo` output. `--backend segformer`
+(default) differs in a few properties, reflecting that there's no
+persistent instance identity:
+
+- `id` / `properties.id` is `"{frame_index}-{class_id}-{component_id}"`
+  (e.g. `"120-1-3"`) instead of a ByteTrack track id — unique per emitted
+  feature, but **not** stable across frames; the same physical building
+  gets a different id in every processed frame.
+- `properties.detection_type` is `"semantic-seg"` instead of `"seg"`.
+- `properties.class` is one of `building` / `tree` / `pavement` /
+  `road` (`background` is never emitted).
+- `metadata.tracker` and `metadata.sample_seconds` are `null` (no tracker,
+  no per-track dedup — every processed frame's blobs are all emitted).
+- `metadata.geometry_source` is `"segformer ground-cover taxonomy"`.
+- With approximate geo-dedup on (the default — see above), surviving
+  features carry `approx_ground_lon`/`approx_ground_lat`, and
+  `metadata.geo_dedup_radius_m`/`metadata.geo_dedup_removed` record the
+  radius used and how many features it collapsed.
+
 ## CLI Reference
 
 ```bash
@@ -195,12 +290,19 @@ python -m triffid_uav_perception.uav_node --poll-api [options]   # PoC, see belo
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--model` | `best.pt` | YOLO segmentation model |
+| `--backend` | `segformer` | `segformer` (SegFormer-MiT-B4) or `yolo` (legacy YOLO-seg) |
+| `--model` | `segformer_mit_b4_groundcover.pth` (`best.pt` for `--backend yolo`) | Model checkpoint path |
 | `--confidence` | `0.5` | Confidence threshold |
-| `--imgsz` | `1280` | YOLO input size |
+| `--imgsz` | `1280` | YOLO input size, `--backend yolo` only |
 | `--stride` | `5` | Process every Nth frame |
-| `--tracker` | `bytetrack.yaml` | Ultralytics tracker config |
-| `--sample-seconds` | `1.0` | Per-track emission throttle (`0` = off) |
+| `--tracker` | `bytetrack.yaml` | Ultralytics tracker config, `--backend yolo` only |
+| `--sample-seconds` | `1.0` | Per-track emission throttle, `--backend yolo` only (`0` = off; segformer has no track to throttle) |
+| `--seg-config` | *(bundled config)* | mmseg config file, `--backend segformer` only |
+| `--seg-device` | `auto` | `cuda:0` / `cpu` / `auto`, `--backend segformer` only |
+| `--seg-classes` | *(checkpoint or built-in default)* | Override class-id→label mapping, e.g. `"0:background,1:building,..."` |
+| `--seg-min-area` | `96` | Min connected-component pixel area, `--backend segformer` only |
+| `--geo-dedup-radius-m` | `4.0` (`0.0`/off for `--backend yolo`) | Approximate ground-position dedup radius in metres (see `geo_dedup.py`); `<= 0` disables. No effect without an SRT sidecar |
+| `--camera-hfov-deg` | `70.0` | Guessed camera horizontal field of view, used only by `--geo-dedup-radius-m` |
 | `--classes` | *(all)* | Comma-separated class ids and/or labels |
 | `--output` | *(video dir)* | Output directory for the GeoJSON |
 | `--srt` | *(auto-detect)* | DJI SRT telemetry sidecar (default: `<video-stem>.srt` next to the video) |
@@ -313,17 +415,24 @@ wired via `deploy.resources` in `docker-compose.uav.yml` and the
 | `./uav_videos/` | `/app/videos/` | Input videos |
 | `./uav_data/` | `/app/uav_data/` | Additional input media |
 | `./uav_samples/` | `/app/samples/` | Output GeoJSON |
-| `./best.pt` | `/app/best.pt` | YOLO model (read-only) |
-| `./classes.txt` | `/app/classes.txt` | Class table (consistency test) |
+| `./segformer_mit_b4_groundcover.pth` | `/app/segformer_mit_b4_groundcover.pth` | SegFormer checkpoint (read-only; default backend — mount is commented out in `docker-compose.uav.yml` until the file exists) |
+| `./best.pt` | `/app/best.pt` | YOLO model, `--backend yolo` (read-only) |
+| `./classes.txt` | `/app/classes.txt` | Class table (consistency test, `--backend yolo`) |
 
 ## Testing
 
 ```bash
 ./run_uav.sh test          # pytest inside the container
-# or on the host (needs numpy/opencv/pytest; no GPU/YOLO required):
+# or on the host (needs numpy/opencv/pytest; no GPU/YOLO/mmseg required —
+# the model backends are exercised through mocks/fakes):
 cd src/triffid_uav_perception && python3 -m pytest test/ -v
 ```
 
 The suite covers the boundary-point reduction, pixel-GeoJSON feature building
-(including polygon ring closure), per-track dedup, the class-filter parser,
-the `classes.txt` ↔ in-code table consistency, and the FUTURISED API client.
+(including polygon ring closure), per-track dedup (yolo backend) and the
+always-emit no-tracking path (segformer backend), the segformer
+connected-component blob extraction (against a fake mmseg result — no real
+checkpoint needed), the approximate geo-dedup projection math and spatial
+clustering (`geo_dedup.py` — closed-form geometry checks, no telemetry file
+needed), the class-filter parsers, the `classes.txt` ↔ in-code table
+consistency, and the FUTURISED API client.

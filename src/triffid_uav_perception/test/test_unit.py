@@ -9,11 +9,13 @@ requiring a GPU or a YOLO model.
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 
+from triffid_uav_perception import uav_node as uav_node_module
 from triffid_uav_perception.uav_node import (
     UAVPipeline,
     TARGET_CLASSES,
@@ -25,8 +27,15 @@ from triffid_uav_perception.uav_node import (
     _detection_to_pixel_feature,
     _build_feature_collection,
     _parse_class_filter,
+    _parse_seg_classes,
     _poll_api_video_once,
 )
+
+try:
+    import torch
+    _HAS_TORCH = True
+except ImportError:
+    _HAS_TORCH = False
 from triffid_uav_perception.srt_metadata import (
     SrtFrameMeta,
     SrtIndex,
@@ -37,6 +46,11 @@ from triffid_uav_perception.api_client import (
     FuturisedClient,
     MediaFile,
     _CAMERA_SUFFIX,
+)
+from triffid_uav_perception.geo_dedup import (
+    dedup_by_ground_position,
+    intrinsics_from_hfov,
+    project_pixel_to_ground,
 )
 
 
@@ -178,6 +192,28 @@ class TestBoundaryPoints:
             assert round(x, 1) == x
             assert round(y, 1) == y
 
+    def test_large_area_override_forces_simplified_contour(self):
+        # class_id=1 isn't in _LARGE_AREA_CLASS_IDS (it's 'fence' there),
+        # but large_area=True must still take the simplified-contour path —
+        # needed for backends (SegFormer) whose class ids are a separate
+        # namespace from the YOLO taxonomy _LARGE_AREA_CLASS_IDS indexes.
+        n = 40
+        contour = [[100 + 100 * math.cos(2 * math.pi * k / n),
+                    100 + 100 * math.sin(2 * math.pi * k / n)]
+                   for k in range(n)]
+        pts = _boundary_points(contour, 'Polygon', 1, large_area=True)
+        assert 8 <= len(pts) <= 12
+
+    def test_large_area_override_false_forces_four_corners(self):
+        # class_id=22 ('road') IS in _LARGE_AREA_CLASS_IDS, but an explicit
+        # large_area=False must override the default lookup.
+        n = 40
+        contour = [[100 + 100 * math.cos(2 * math.pi * k / n),
+                    100 + 100 * math.sin(2 * math.pi * k / n)]
+                   for k in range(n)]
+        pts = _boundary_points(contour, 'Polygon', 22, large_area=False)
+        assert len(pts) == 4
+
 
 # ═══════════════════════════════════════════════════════════════════
 #  Pixel-space GeoJSON tests
@@ -256,6 +292,36 @@ class TestPixelFeatureBuilding:
         parsed = json.loads(json.dumps(feat))
         assert parsed['properties']['frame_index'] == 5
 
+    def test_feature_id_combines_with_frame_index(self):
+        # Untracked (no persistent id — e.g. the segformer backend) but
+        # carrying a per-frame-unique feature_id: the emitted GeoJSON id
+        # must still be unique, not every untracked feature sharing "-1".
+        det = _det('Polygon', [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], 1,
+                   'building', track_id=-1)
+        det['feature_id'] = '1-3'
+        feat = _detection_to_pixel_feature(det, 42, 1.4)
+        assert feat['id'] == '42-1-3'
+        assert feat['properties']['id'] == '42-1-3'
+
+    def test_feature_id_absent_falls_back_to_track_id(self):
+        feat = _detection_to_pixel_feature(
+            _det('Point', [[5.0, 5.0]], 23, 'citizen', track_id=9), 0, 0.0,
+        )
+        assert feat['id'] == '9'
+
+    def test_detection_type_override(self):
+        det = _det('Polygon', [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], 4,
+                   'road', track_id=-1)
+        det['detection_type'] = 'semantic-seg'
+        feat = _detection_to_pixel_feature(det, 0, 0.0)
+        assert feat['properties']['detection_type'] == 'semantic-seg'
+
+    def test_detection_type_defaults_to_seg(self):
+        feat = _detection_to_pixel_feature(
+            _det('Point', [[1.0, 1.0]], 23, 'citizen'), 0, 0.0,
+        )
+        assert feat['properties']['detection_type'] == 'seg'
+
 
 class TestFeatureCollection:
 
@@ -280,6 +346,30 @@ class TestParseClassFilter:
 
     def test_ids_and_labels(self):
         assert _parse_class_filter('14, Building,22') == {14, 'building', 22}
+
+
+class TestParseSegClasses:
+
+    def test_none_and_empty(self):
+        assert _parse_seg_classes(None) is None
+        assert _parse_seg_classes('') is None
+
+    def test_parses_id_label_pairs(self):
+        mapping = _parse_seg_classes(
+            '0:background,1:building,2:tree,3:pavement,4:road',
+        )
+        assert mapping == {
+            0: 'background', 1: 'building', 2: 'tree',
+            3: 'pavement', 4: 'road',
+        }
+
+    def test_lowercases_labels_and_strips_whitespace(self):
+        mapping = _parse_seg_classes(' 0 : Background , 1:Building ')
+        assert mapping == {0: 'background', 1: 'building'}
+
+    def test_malformed_entry_raises(self):
+        with pytest.raises(ValueError):
+            _parse_seg_classes('not-a-pair')
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -360,6 +450,431 @@ class TestVideoDedup:
         assert meta['classes'] == 'all'
         assert 'coordinate_space' in meta
         assert res['type'] == 'FeatureCollection'
+
+
+class TestVideoNoTrackingBackend:
+    """The segformer backend has no persistent track id, so every blob is
+    untracked (id=-1) — process_video's existing 'untracked always emits'
+    branch must fire every processed frame regardless of sample_seconds,
+    and each blob keeps a distinct feature id via feature_id+frame_index."""
+
+    def _run(self, sample_seconds):
+        p = UAVPipeline.__new__(UAVPipeline)
+        p.backend = 'segformer'
+        p.model = MagicMock()
+        p.conf_thresh = 0.5
+
+        def _fake_track_frame(frame, tracker):
+            return [{
+                'id': -1,
+                'feature_id': '1-1',
+                'label': 'building',
+                'class_id': 1,
+                'confidence': 0.9,
+                'bbox': [0.0, 0.0, 4.0, 4.0],
+                'geometry_type': 'Polygon',
+                'detection_type': 'semantic-seg',
+                'points': [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]],
+            }]
+        p._track_frame = _fake_track_frame
+
+        # fps=10, stride=4 → processes frame 0 (t=0.0s) and frame 4 (t=0.4s).
+        with patch('triffid_uav_perception.uav_node.cv2.VideoCapture',
+                   return_value=_FakeCap(5, 10.0)):
+            return p.process_video('x.mp4', stride=4,
+                                   sample_seconds=sample_seconds)
+
+    def test_every_processed_frame_emits_despite_large_window(self):
+        # A 1.0s dedup window would collapse a *tracked* id emitted 0.4s
+        # apart down to one feature (see TestVideoDedup); untracked blobs
+        # must not be throttled the same way.
+        res = self._run(1.0)
+        assert len(res['features']) == 2
+        frame_indices = sorted(
+            f['properties']['frame_index'] for f in res['features']
+        )
+        assert frame_indices == [0, 4]
+
+    def test_feature_ids_are_distinct_across_frames(self):
+        res = self._run(1.0)
+        ids = {f['id'] for f in res['features']}
+        assert ids == {'0-1-1', '4-1-1'}
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason='torch not installed')
+class TestSegformerInference:
+    """UAVPipeline._infer_frame_segformer: reduces a fake mmseg semantic
+    segmentation result (no real mmseg/checkpoint needed) to per-blob
+    detections via connected-component labeling."""
+
+    _CLASSES = {0: 'background', 1: 'building', 2: 'tree',
+                3: 'pavement', 4: 'road'}
+
+    def _pipeline(self, min_area=5, confidence=0.0):
+        p = UAVPipeline.__new__(UAVPipeline)
+        p.backend = 'segformer'
+        p.conf_thresh = confidence
+        p.seg_min_area = min_area
+        p.seg_classes = dict(self._CLASSES)
+        p.model = MagicMock()
+        return p
+
+    @staticmethod
+    def _fake_result(pred: np.ndarray, num_classes: int):
+        """Build a fake mmseg SegDataSample: pred_sem_seg = the given
+        class-index map, seg_logits = confident (peaked) logits favoring
+        that same class at every pixel."""
+        pred_t = torch.from_numpy(pred.astype(np.int64)).unsqueeze(0)
+        logits = torch.zeros((num_classes,) + pred.shape, dtype=torch.float32)
+        for c in range(num_classes):
+            logits[c][pred == c] = 10.0
+        return SimpleNamespace(
+            pred_sem_seg=SimpleNamespace(data=pred_t),
+            seg_logits=SimpleNamespace(data=logits),
+        )
+
+    def _run(self, pred, monkeypatch, **pipeline_kwargs):
+        result = self._fake_result(pred, len(self._CLASSES))
+        monkeypatch.setattr(
+            uav_node_module, '_mmseg_inference_model',
+            lambda model, frame: result, raising=False,
+        )
+        p = self._pipeline(**pipeline_kwargs)
+        frame = np.zeros(pred.shape + (3,), dtype=np.uint8)
+        return p._infer_frame_segformer(frame)
+
+    def test_background_never_emitted(self, monkeypatch):
+        pred = np.zeros((10, 10), dtype=np.int64)   # all background
+        dets = self._run(pred, monkeypatch)
+        assert dets == []
+
+    def test_blob_below_min_area_is_dropped(self, monkeypatch):
+        pred = np.zeros((10, 10), dtype=np.int64)
+        pred[0:2, 0:2] = 1   # 'building', area 4 < min_area 5
+        dets = self._run(pred, monkeypatch, min_area=5)
+        assert dets == []
+
+    def test_blob_above_min_area_is_emitted(self, monkeypatch):
+        pred = np.zeros((10, 10), dtype=np.int64)
+        pred[0:4, 0:4] = 1   # 'building', area 16 >= min_area 5
+        dets = self._run(pred, monkeypatch, min_area=5)
+        assert len(dets) == 1
+        det = dets[0]
+        assert det['label'] == 'building'
+        assert det['class_id'] == 1
+        assert det['id'] == -1
+        assert det['feature_id'] == '1-1'
+        assert det['geometry_type'] == 'Polygon'
+        assert det['detection_type'] == 'semantic-seg'
+        assert det['confidence'] > 0.9
+
+    def test_disjoint_blobs_of_the_same_class_get_distinct_feature_ids(
+        self, monkeypatch,
+    ):
+        pred = np.zeros((20, 20), dtype=np.int64)
+        pred[0:4, 0:4] = 4      # 'road' blob #1
+        pred[10:14, 10:14] = 4  # 'road' blob #2, disjoint
+        dets = self._run(pred, monkeypatch, min_area=5)
+        assert len(dets) == 2
+        assert len({d['feature_id'] for d in dets}) == 2
+
+    def test_low_confidence_blob_is_dropped(self, monkeypatch):
+        pred = np.zeros((10, 10), dtype=np.int64)
+        pred[0:4, 0:4] = 1
+        result = SimpleNamespace(
+            pred_sem_seg=SimpleNamespace(
+                data=torch.from_numpy(pred).unsqueeze(0)),
+            # Flat logits → uniform softmax (~0.2 over 5 classes) → below
+            # the 0.5 confidence threshold.
+            seg_logits=SimpleNamespace(
+                data=torch.zeros((5, 10, 10), dtype=torch.float32)),
+        )
+        monkeypatch.setattr(
+            uav_node_module, '_mmseg_inference_model',
+            lambda model, frame: result, raising=False,
+        )
+        p = self._pipeline(min_area=5, confidence=0.5)
+        frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        assert p._infer_frame_segformer(frame) == []
+
+
+class TestBackendSelection:
+
+    def test_invalid_backend_raises(self):
+        with pytest.raises(ValueError):
+            UAVPipeline(backend='not-a-real-backend')
+
+    def test_segformer_missing_dependency_raises(self, monkeypatch):
+        monkeypatch.setattr(uav_node_module, '_HAS_MMSEG', False)
+        with pytest.raises(RuntimeError, match='mmsegmentation'):
+            UAVPipeline(backend='segformer')
+
+    def test_yolo_missing_dependency_raises(self, monkeypatch):
+        monkeypatch.setattr(uav_node_module, '_HAS_YOLO', False)
+        with pytest.raises(RuntimeError, match='ultralytics'):
+            UAVPipeline(backend='yolo')
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason='torch not installed')
+class TestSegformerCheckpointClassPriority:
+    """Regression test: mmseg.apis.init_model() silently substitutes a
+    bogus default dataset_meta (observed in practice: 19-class Cityscapes)
+    when a checkpoint carries no real one — model.dataset_meta being
+    non-empty does NOT mean it's trustworthy. UAVPipeline must prefer the
+    checkpoint's own top-level 'classes' key (this project's fine-tuning
+    format) over whatever ends up on model.dataset_meta."""
+
+    @staticmethod
+    def _write_ckpt(tmp_path, classes):
+        ckpt = {'state_dict': {}, 'num_classes': 5}
+        if classes is not None:
+            ckpt['classes'] = classes
+        path = tmp_path / 'fake.pth'
+        torch.save(ckpt, path)
+        return str(path)
+
+    def _build(self, monkeypatch, tmp_path, ckpt_classes, dataset_meta,
+              seg_classes=None):
+        monkeypatch.setattr(uav_node_module, '_HAS_MMSEG', True)
+        fake_model = MagicMock()
+        fake_model.dataset_meta = dataset_meta
+        monkeypatch.setattr(
+            uav_node_module, '_mmseg_init_model',
+            lambda config, ckpt, device: fake_model, raising=False,
+        )
+        ckpt_path = self._write_ckpt(tmp_path, ckpt_classes)
+        return UAVPipeline(model_path=ckpt_path, backend='segformer',
+                           seg_device='cpu', seg_classes=seg_classes)
+
+    def test_top_level_classes_win_over_bogus_dataset_meta(
+        self, monkeypatch, tmp_path,
+    ):
+        pipeline = self._build(
+            monkeypatch, tmp_path,
+            ckpt_classes=('Background', 'Building', 'Tree', 'Pavement', 'Road'),
+            dataset_meta={
+                'classes': ('road', 'sidewalk', 'building', 'wall', 'fence'),
+            },
+        )
+        assert pipeline.seg_classes == {
+            0: 'background', 1: 'building', 2: 'tree',
+            3: 'pavement', 4: 'road',
+        }
+
+    def test_falls_back_to_dataset_meta_when_no_top_level_classes(
+        self, monkeypatch, tmp_path,
+    ):
+        pipeline = self._build(
+            monkeypatch, tmp_path, ckpt_classes=None,
+            dataset_meta={
+                'classes': ('background', 'building', 'tree', 'pavement', 'road'),
+            },
+        )
+        assert pipeline.seg_classes[1] == 'building'
+
+    def test_falls_back_to_default_when_neither_present(
+        self, monkeypatch, tmp_path,
+    ):
+        pipeline = self._build(
+            monkeypatch, tmp_path, ckpt_classes=None, dataset_meta=None,
+        )
+        assert pipeline.seg_classes == dict(
+            uav_node_module._SEGFORMER_DEFAULT_CLASSES,
+        )
+
+    def test_explicit_seg_classes_overrides_everything(
+        self, monkeypatch, tmp_path,
+    ):
+        pipeline = self._build(
+            monkeypatch, tmp_path,
+            ckpt_classes=('Background', 'Building', 'Tree', 'Pavement', 'Road'),
+            dataset_meta={'classes': ('road', 'sidewalk')},
+            seg_classes={0: 'x', 1: 'y'},
+        )
+        assert pipeline.seg_classes == {0: 'x', 1: 'y'}
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Approximate geo-dedup tests (geo_dedup.py)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestGeoDedupProjection:
+    """project_pixel_to_ground: flat-ground ray-cast from pixel + drone
+    GPS/altitude + gimbal angles. No real telemetry/model needed — these
+    are closed-form geometry checks against known camera orientations."""
+
+    _DRONE = dict(lat=49.726349, lon=13.350951, abs_alt=431.531)
+    _GROUND_ALT = 431.531 - 36.280   # abs_alt - rel_alt
+
+    def _intr(self):
+        return intrinsics_from_hfov(3840, 2160, 70.0)
+
+    def test_hfov_gives_expected_focal_length(self):
+        # A 90 deg HFOV means the image half-width subtends 45 deg, so
+        # fx == half the pixel width (tan(45 deg) == 1).
+        intr = intrinsics_from_hfov(2000, 1000, 90.0)
+        assert intr.fx == pytest.approx(1000.0)
+        assert intr.cx == 1000.0 and intr.cy == 500.0
+
+    def test_nadir_centre_pixel_hits_directly_below_drone(self):
+        # Straight-down gimbal (pitch=-90), zero roll: the centre pixel
+        # must land on the drone's own (lon, lat) regardless of yaw —
+        # looking straight down is yaw-invariant when level.
+        intr = self._intr()
+        for yaw in (0.0, 45.0, 123.0, 300.0):
+            result = project_pixel_to_ground(
+                u=3840 / 2, v=2160 / 2,
+                gimbal_yaw=yaw, gimbal_pitch=-90.0, gimbal_roll=0.0,
+                ground_alt=self._GROUND_ALT, intrinsics=intr, **self._DRONE,
+            )
+            assert result is not None
+            lon, lat = result
+            assert lon == pytest.approx(self._DRONE['lon'], abs=1e-9)
+            assert lat == pytest.approx(self._DRONE['lat'], abs=1e-9)
+
+    def test_horizontal_gimbal_never_hits_ground(self):
+        # pitch=0 (looking at the horizon) never intersects a ground
+        # plane below the drone.
+        intr = self._intr()
+        result = project_pixel_to_ground(
+            u=3840 / 2, v=2160 / 2,
+            gimbal_yaw=0.0, gimbal_pitch=0.0, gimbal_roll=0.0,
+            ground_alt=self._GROUND_ALT, intrinsics=intr, **self._DRONE,
+        )
+        assert result is None
+
+    def test_drone_at_or_below_ground_returns_none(self):
+        intr = self._intr()
+        result = project_pixel_to_ground(
+            u=3840 / 2, v=2160 / 2,
+            lat=0.0, lon=0.0, abs_alt=100.0, ground_alt=100.0,
+            gimbal_yaw=0.0, gimbal_pitch=-90.0, gimbal_roll=0.0,
+            intrinsics=intr,
+        )
+        assert result is None
+
+    def test_off_nadir_shift_is_eastward_not_northward(self):
+        # Nadir + yaw=0 + zero roll: camera 'right' is East. A pixel to
+        # the right of centre should shift longitude, not latitude.
+        intr = self._intr()
+        result = project_pixel_to_ground(
+            u=3840 / 2 + 500, v=2160 / 2,
+            gimbal_yaw=0.0, gimbal_pitch=-90.0, gimbal_roll=0.0,
+            ground_alt=self._GROUND_ALT, intrinsics=intr, **self._DRONE,
+        )
+        assert result is not None
+        lon, lat = result
+        assert lon > self._DRONE['lon']
+        assert lat == pytest.approx(self._DRONE['lat'], abs=1e-9)
+
+
+class TestDedupByGroundPosition:
+    """dedup_by_ground_position: greedy per-class radius merge, mirroring
+    triffid_ugv_perception.geojson_bridge._deduplicate_features."""
+
+    @staticmethod
+    def _feat(lon, lat, cls='building', confidence=0.9):
+        return {
+            'properties': {
+                'class': cls, 'confidence': confidence,
+                'approx_ground_lon': lon, 'approx_ground_lat': lat,
+            },
+        }
+
+    def test_close_same_class_features_merge_keeping_highest_confidence(self):
+        a = self._feat(13.350951, 49.726349, confidence=0.9)
+        b = self._feat(13.350952, 49.726350, confidence=0.7)  # ~0.1 m away
+        kept = dedup_by_ground_position([a, b], radius_m=5.0)
+        assert len(kept) == 1
+        assert kept[0]['properties']['confidence'] == 0.9
+
+    def test_different_classes_never_merge(self):
+        a = self._feat(13.350951, 49.726349, cls='building')
+        b = self._feat(13.350952, 49.726350, cls='tree')
+        kept = dedup_by_ground_position([a, b], radius_m=5.0)
+        assert len(kept) == 2
+
+    def test_far_apart_same_class_does_not_merge(self):
+        a = self._feat(13.350951, 49.726349)
+        b = self._feat(13.360951, 49.736349)  # roughly 1+ km away
+        kept = dedup_by_ground_position([a, b], radius_m=5.0)
+        assert len(kept) == 2
+
+    def test_features_without_approx_position_pass_through(self):
+        a = {'properties': {'class': 'building', 'confidence': 0.9}}
+        b = {'properties': {'class': 'building', 'confidence': 0.8}}
+        kept = dedup_by_ground_position([a, b], radius_m=5.0)
+        assert len(kept) == 2
+
+    def test_zero_radius_disables_dedup(self):
+        a = self._feat(13.350951, 49.726349)
+        b = self._feat(13.350951, 49.726349)  # identical position
+        assert dedup_by_ground_position([a, b], radius_m=0.0) == [a, b]
+
+    def test_single_feature_passthrough(self):
+        a = self._feat(13.350951, 49.726349)
+        assert dedup_by_ground_position([a], radius_m=5.0) == [a]
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason='torch not installed')
+class TestGeoDedupIntegration:
+    """UAVPipeline._geo_dedup: end-to-end wiring between the pixel-space
+    features process_video builds and the geo_dedup module."""
+
+    @staticmethod
+    def _feature(px, py, cls='building', confidence=0.9, telemetry=True):
+        props = {
+            'class': cls, 'confidence': confidence,
+            'id': f'{px}-{py}',
+        }
+        if telemetry:
+            props.update({
+                'drone_latitude': 49.726349, 'drone_longitude': 13.350951,
+                'drone_altitude_m': 431.531, 'drone_rel_altitude_m': 36.280,
+                'gimbal_yaw': 0.0, 'gimbal_pitch': -90.0, 'gimbal_roll': 0.0,
+            })
+        return {
+            'type': 'Feature', 'id': props['id'],
+            'geometry': {'type': 'MultiPoint', 'coordinates': [[px, py]]},
+            'properties': props,
+        }
+
+    def _pipeline(self, radius_m=4.0, hfov=70.0):
+        p = UAVPipeline.__new__(UAVPipeline)
+        p.geo_dedup_radius_m = radius_m
+        p.camera_hfov_deg = hfov
+        return p
+
+    def test_merges_same_pixel_repeated_across_frames(self):
+        # Same centre pixel + same (fake, constant) telemetry in every
+        # "frame" == the exact scenario a static object re-detected with
+        # no cross-frame tracking produces.
+        feats = [self._feature(1920, 1080) for _ in range(5)]
+        result = self._pipeline()._geo_dedup(feats, width=3840, height=2160)
+        assert len(result) == 1
+        assert 'approx_ground_lon' in result[0]['properties']
+        assert 'approx_ground_lat' in result[0]['properties']
+
+    def test_features_without_telemetry_are_never_deduped(self):
+        feats = [self._feature(1920, 1080, telemetry=False) for _ in range(5)]
+        result = self._pipeline()._geo_dedup(feats, width=3840, height=2160)
+        assert len(result) == 5
+        assert all('approx_ground_lon' not in f['properties'] for f in result)
+
+    def test_different_classes_not_merged(self):
+        feats = [
+            self._feature(1920, 1080, cls='building'),
+            self._feature(1920, 1080, cls='tree'),
+        ]
+        result = self._pipeline()._geo_dedup(feats, width=3840, height=2160)
+        assert len(result) == 2
+
+    def test_radius_zero_keeps_everything(self):
+        feats = [self._feature(1920, 1080) for _ in range(5)]
+        result = self._pipeline(radius_m=0.0)._geo_dedup(
+            feats, width=3840, height=2160,
+        )
+        assert len(result) == 5
 
 
 # ═══════════════════════════════════════════════════════════════════

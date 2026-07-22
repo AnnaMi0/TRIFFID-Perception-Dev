@@ -45,8 +45,9 @@ Uses a pixel-aligned RGB-D camera (Intel RealSense with depth aligned to colour,
  │  Intel RealSense (RGB-D)     │    │  UAV video (offline file;     │
  │  SOURCE=bag: /camera_front/* │    │  live FUTURISED stream later) │
  │  SOURCE=live:                │    │  uav_node.py (Python)         │
- │  /camera_front_435i/*/       │    │  YOLO + ByteTrack → boundary  │
- └──────────────┬───────────────┘    │  pixels → pixel-space GeoJSON │
+ │  /camera_front_435i/*/       │    │  SegFormer-MiT-B4 semantic seg│
+ │                               │    │  (default) or YOLO+ByteTrack  │
+ └──────────────┬───────────────┘    │  → boundary pixels → GeoJSON  │
                 │                    └────────────┬──────────────────┘
                 ▼                                 │
  ┌─────────────────────────────────┐              ▼
@@ -549,7 +550,7 @@ hua_ws/
 ├── docker-compose.yml          # UGV container (GPU, volumes, network, MQTT_PORT passthrough)
 ├── docker-compose.uav.yml      # UAV container (lightweight, no ROS2)
 ├── Dockerfile                  # UGV image: ROS2 Humble + CUDA + ultralytics
-├── Dockerfile.uav              # UAV image: Python 3.10 + ultralytics
+├── Dockerfile.uav              # UAV image: Python 3.10 + mmsegmentation (default) + ultralytics (--backend yolo)
 ├── run.sh                      # UGV all-in-one runner (build/start [--bag|--live]/stop/test/...)
 ├── run_uav.sh                  # UAV all-in-one runner (build/video/test/...)
 ├── docker_entrypoint.sh
@@ -579,7 +580,10 @@ hua_ws/
     │   ├── README.md
     │   ├── triffid_uav_perception/
     │   │   ├── api_client.py        # FUTURISED API client (future live-video source)
-    │   │   └── uav_node.py          # Video pipeline: YOLO + tracking → pixel-space GeoJSON
+    │   │   ├── configs/
+    │   │   │   └── segformer_mit_b4_groundcover.py  # mmseg SegFormer-MiT-B4 config
+    │   │   ├── geo_dedup.py         # Approximate ground-position dedup (segformer backend)
+    │   │   └── uav_node.py          # Video pipeline: SegFormer (default) or YOLO+tracking → pixel-space GeoJSON
     │   └── test/
     │       └── test_unit.py         # UAV unit tests
     │

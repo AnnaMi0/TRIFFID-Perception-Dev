@@ -8,10 +8,15 @@ Standalone pipeline (no ROS2) that processes drone video:
      api_client.py; FUTURISED does not stream live video today, it serves
      uploaded files the same way it serves images, so "live" here means
      "poll for newly uploaded videos and process each one."
-  2. Run the YOLO-seg model with persistent ByteTrack IDs across frames
+  2. Run the perception model on each sampled frame — either the SegFormer
+     (mmsegmentation) semantic-segmentation backend (default: background +
+     building/tree/pavement/road, reduced to per-frame instances via
+     connected-component labeling — SegFormer has no notion of instance
+     identity, so there's no cross-frame tracking here), or the legacy
+     YOLO-seg backend with persistent ByteTrack IDs (--backend yolo)
   3. Reduce each detection to a handful of independent pixel sample points
-     (not an outline) — how many is decided by its classes.txt geometry
-     type (Point / Line / Polygon), purely to control sampling density
+     (not an outline) — how many is decided by its geometry type
+     (Point / Line / Polygon), purely to control sampling density
   4. Save one GeoJSON FeatureCollection per video, in PIXEL coordinates —
      a downstream consumer raycasts each point independently against a
      3D Gaussian Splatting reconstruction to recover real-world coordinates
@@ -21,7 +26,12 @@ Standalone pipeline (no ROS2) that processes drone video:
 Usage:
   python -m triffid_uav_perception.uav_node video.mp4
   python -m triffid_uav_perception.uav_node video.mp4 \\
-      --model best.pt --stride 5 --sample-seconds 1.0 --output ./samples
+      --model segformer_mit_b4_groundcover.pth --stride 5 \\
+      --sample-seconds 1.0 --output ./samples
+
+  # Legacy YOLO-seg + ByteTrack backend (63-class disaster-response model)
+  python -m triffid_uav_perception.uav_node video.mp4 \\
+      --backend yolo --model best.pt
 
   # PoC: poll FUTURISED for new video uploads instead of a local file
   python -m triffid_uav_perception.uav_node --poll-api \\
@@ -32,6 +42,7 @@ import argparse
 import json
 import logging
 import os
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +53,12 @@ import numpy as np
 
 from triffid_uav_perception.api_client import FuturisedClient
 from triffid_uav_perception.srt_metadata import SrtIndex, find_sidecar_srt
+from triffid_uav_perception.geo_dedup import (
+    CameraIntrinsics,
+    dedup_by_ground_position,
+    intrinsics_from_hfov,
+    project_pixel_to_ground,
+)
 
 try:
     from ultralytics import YOLO
@@ -49,7 +66,44 @@ try:
 except ImportError:
     _HAS_YOLO = False
 
+try:
+    import torch
+    from mmseg.apis import init_model as _mmseg_init_model
+    from mmseg.apis import inference_model as _mmseg_inference_model
+    _HAS_MMSEG = True
+except ImportError:
+    _HAS_MMSEG = False
+
 log = logging.getLogger('triffid_uav')
+
+# Default mmseg config bundled with this package (see configs/README for
+# how it was derived). Only used when --seg-config isn't given.
+_DEFAULT_SEGFORMER_CONFIG = str(
+    Path(__file__).resolve().parent / 'configs'
+    / 'segformer_mit_b4_groundcover.py'
+)
+
+# Fallback ground-cover class table for the SegFormer backend — used only
+# when the checkpoint carries no class names of its own (see
+# UAVPipeline.__init__). Background is never emitted as a detection.
+_SEGFORMER_DEFAULT_CLASSES = {
+    0: 'background',
+    1: 'building',
+    2: 'tree',
+    3: 'pavement',
+    4: 'road',
+}
+
+# All SegFormer ground-cover classes are broad, irregular regions rather
+# than compact objects — always take the simplified 8-12 point contour,
+# never the 4-corner min-area-rect branch used for compact Polygon classes
+# in the YOLO taxonomy.
+_SEGFORMER_GEOMETRY = {
+    'building': 'Polygon',
+    'tree': 'Polygon',
+    'pavement': 'Polygon',
+    'road': 'Polygon',
+}
 
 
 # Same 63 classes as UGV (shared TRIFFID model)
@@ -104,6 +158,9 @@ _CLASS_COLORS = {
     'chainsaw': '#b8860b', 'bag': '#bc8f8f', 'barrel': '#8b8682',
     'furniture': '#deb887', 'tank': '#2e8b57', 'crane': '#b8860b',
     'excavator': '#daa520', 'lifesaver': '#ff4500',
+    # SegFormer ground-cover backend — 'building'/'road'/'pavement' reuse
+    # the entries above (same label strings); 'tree' is new.
+    'tree': '#3cb371',
 }
 
 _CLASS_CATEGORIES = {
@@ -135,6 +192,8 @@ _CLASS_CATEGORIES = {
     'chainsaw': 'equipment', 'bag': 'equipment', 'barrel': 'equipment',
     'furniture': 'equipment', 'tank': 'equipment', 'crane': 'equipment',
     'excavator': 'equipment', 'lifesaver': 'equipment',
+    # SegFormer ground-cover backend — see _CLASS_COLORS note above.
+    'tree': 'nature',
 }
 
 _CLASS_SYMBOLS = {
@@ -279,8 +338,8 @@ def _simplify_contour(pts: np.ndarray, lo: int = 8, hi: int = 12,
     return best
 
 
-def _boundary_points(contour_xy, geometry_type: str, class_id: int,
-                     bbox=None) -> list:
+def _boundary_points(contour_xy, geometry_type: str, class_id,
+                     bbox=None, large_area: Optional[bool] = None) -> list:
     """Reduce a detection to a few boundary pixel points for raycasting.
 
     Parameters
@@ -291,9 +350,16 @@ def _boundary_points(contour_xy, geometry_type: str, class_id: int,
     geometry_type : str
         ``'Point' | 'Line' | 'Polygon'`` from ``_GEOMETRY_TYPE_BY_ID``.
     class_id : int
-        Selects the large-area contour branch for Polygon classes.
+        Selects the large-area contour branch for Polygon classes via
+        ``_LARGE_AREA_CLASS_IDS`` (YOLO 63-class taxonomy) — ignored when
+        ``large_area`` is given explicitly.
     bbox : sequence or None
         ``[x1, y1, x2, y2]`` fallback when no usable contour is available.
+    large_area : bool, optional
+        Overrides the ``class_id in _LARGE_AREA_CLASS_IDS`` lookup. Callers
+        outside the YOLO taxonomy (e.g. the SegFormer backend, whose
+        class ids are a separate small namespace) must pass this
+        explicitly rather than rely on the default lookup.
 
     Returns a list of ``[x, y]`` points rounded to 1 decimal:
     Point → 1, Line → 4 (min-area-rect corners), Polygon → 4 corners or
@@ -319,7 +385,10 @@ def _boundary_points(contour_xy, geometry_type: str, class_id: int,
     if geometry_type == 'Point':
         return _round([[float(pts[:, 0].mean()), float(pts[:, 1].mean())]])
 
-    if geometry_type == 'Polygon' and class_id in _LARGE_AREA_CLASS_IDS:
+    if large_area is None:
+        large_area = class_id in _LARGE_AREA_CLASS_IDS
+
+    if geometry_type == 'Polygon' and large_area:
         simplified = _simplify_contour(pts)
         if simplified is not None and len(simplified) >= 3:
             return _round(simplified)
@@ -355,6 +424,14 @@ def _detection_to_pixel_feature(det: dict, frame_index: int,
 
     Properties otherwise mirror the UGV geojson_bridge feature schema so
     both platforms render consistently on the TELESTO map.
+
+    ``det['id']`` is a persistent cross-frame track id for backends that
+    have one (YOLO + ByteTrack). Backends without instance identity (e.g.
+    SegFormer's per-frame connected-component blobs) set ``id=-1`` and
+    instead carry a ``feature_id`` unique *within that frame* (e.g.
+    ``"{class_id}-{component_id}"``); this function combines it with
+    ``frame_index`` so every emitted feature still gets a distinct,
+    reproducible GeoJSON ``id`` instead of every blob sharing ``"-1"``.
     """
     label = det['label']
     points = det['points']
@@ -365,7 +442,10 @@ def _detection_to_pixel_feature(det: dict, frame_index: int,
     else:
         geometry = {"type": "MultiPoint", "coordinates": points}
 
-    track_id = str(det['id'])
+    if 'feature_id' in det:
+        track_id = f"{frame_index}-{det['feature_id']}"
+    else:
+        track_id = str(det['id'])
     feature = {
         "type": "Feature",
         "id": track_id,
@@ -378,7 +458,7 @@ def _detection_to_pixel_feature(det: dict, frame_index: int,
             "frame_index": frame_index,
             "timestamp_s": timestamp_s,
             "category": _CLASS_CATEGORIES.get(label, 'unknown'),
-            "detection_type": "seg",
+            "detection_type": det.get('detection_type', 'seg'),
             "source": "uav",
             "coordinate_space": "pixel",
             "classes_txt_geometry": geom_type,
@@ -444,6 +524,25 @@ def _parse_class_filter(spec: Optional[str]) -> Optional[set]:
     return class_filter or None
 
 
+def _parse_seg_classes(spec: Optional[str]) -> Optional[dict]:
+    """Parse ``--seg-classes``, e.g. ``"0:background,1:building"``, into a
+    ``{class_id: label}`` dict. Returns None when unset."""
+    if not spec:
+        return None
+    mapping = {}
+    for tok in spec.split(','):
+        tok = tok.strip()
+        if not tok:
+            continue
+        cls_id, sep, label = tok.partition(':')
+        if not sep or not label:
+            raise ValueError(
+                f'--seg-classes entry {tok!r} is not "id:label"'
+            )
+        mapping[int(cls_id)] = label.strip().lower()
+    return mapping or None
+
+
 def _open_video(video_path: str):
     """Open a video and return ``(cap, fps, width, height, total_frames)``.
 
@@ -466,25 +565,159 @@ def _open_video(video_path: str):
 
 
 class UAVPipeline:
-    """UAV perception pipeline: video in, pixel-space GeoJSON out."""
+    """UAV perception pipeline: video in, pixel-space GeoJSON out.
+
+    Two interchangeable model backends:
+
+    - ``'segformer'`` (default) — SegFormer-MiT-B4 (mmsegmentation) semantic
+      segmentation over background/building/tree/pavement/road. Semantic
+      segmentation has no notion of instance identity, so there's no
+      cross-frame tracking: each processed frame's per-class mask is split
+      into per-frame instances via connected-component labeling.
+    - ``'yolo'`` — the legacy 63-class disaster-response YOLO-seg model with
+      persistent ByteTrack/BoT-SORT track ids across frames.
+    """
+
+    # Defaults so code paths that construct a bare instance (e.g. tests via
+    # ``UAVPipeline.__new__``) still see sane values without running
+    # __init__.
+    backend = 'yolo'
+    model_path = 'best.pt'
+    geo_dedup_radius_m = 0.0
+    camera_hfov_deg = 70.0
 
     def __init__(
         self,
-        model_path: str = 'best.pt',
+        model_path: Optional[str] = None,
         confidence: float = 0.5,
         yolo_imgsz: int = 1280,
+        backend: str = 'segformer',
+        seg_config: Optional[str] = None,
+        seg_device: str = 'auto',
+        seg_classes: Optional[dict] = None,
+        seg_min_area: int = 96,
+        geo_dedup_radius_m: Optional[float] = None,
+        camera_hfov_deg: float = 70.0,
     ):
+        if backend not in ('segformer', 'yolo'):
+            raise ValueError(
+                f"backend must be 'segformer' or 'yolo', got {backend!r}"
+            )
         self.conf_thresh = confidence
         self.yolo_imgsz = yolo_imgsz
+        self.backend = backend
+        self.seg_min_area = seg_min_area
+        self.camera_hfov_deg = camera_hfov_deg
+        self.model_path = model_path or (
+            'segformer_mit_b4_groundcover.pth' if backend == 'segformer'
+            else 'best.pt'
+        )
+        # Approximate geo-dedup (see geo_dedup.py) defaults on for segformer
+        # — its lack of cross-frame tracking means static scenery gets
+        # re-detected every processed frame — and off for yolo, which
+        # already dedups via persistent track ids; pass a value explicitly
+        # to override either way. <= 0 disables it.
+        self.geo_dedup_radius_m = (
+            geo_dedup_radius_m if geo_dedup_radius_m is not None
+            else (4.0 if backend == 'segformer' else 0.0)
+        )
 
-        if not _HAS_YOLO:
+        if backend == 'yolo':
+            if not _HAS_YOLO:
+                raise RuntimeError(
+                    'ultralytics is required for --backend yolo — '
+                    'pip install ultralytics'
+                )
+            log.info(f'Loading YOLO model: {self.model_path}')
+            self.model = YOLO(self.model_path)
+            log.info('Model loaded.')
+            return
+
+        # backend == 'segformer'
+        if not _HAS_MMSEG:
             raise RuntimeError(
-                'ultralytics is required for the UAV pipeline — '
-                'pip install ultralytics'
+                'mmsegmentation is required for --backend segformer — '
+                'pip install -U openmim && '
+                'mim install mmengine "mmcv>=2.0.0,<2.2.0" mmsegmentation'
             )
-        log.info(f'Loading YOLO model: {model_path}')
-        self.model = YOLO(model_path)
+        if seg_device == 'auto':
+            seg_device = 'cuda:0' if torch.cuda.is_available() else 'cpu'
+        config_path = seg_config or _DEFAULT_SEGFORMER_CONFIG
+        log.info(
+            f'Loading SegFormer-MiT-B4 model: {self.model_path} '
+            f'(config={config_path}, device={seg_device})'
+        )
+
+        # Peek at the raw checkpoint first. mmseg.apis.init_model()
+        # unconditionally does `checkpoint['meta'].get('dataset_meta')` —
+        # it crashes with KeyError on checkpoints that have no 'meta' key
+        # at all, which is exactly what TRIFFID's own fine-tuning script
+        # saves (a bare {'state_dict', 'classes', 'num_classes'} dict, not
+        # an mmseg Runner checkpoint). Work around it by loading through a
+        # temp copy patched with an empty 'meta' — keeps using the tested
+        # init_model/inference_model API instead of reimplementing it.
+        raw_ckpt = torch.load(self.model_path, map_location='cpu',
+                              weights_only=False)
+        ckpt_top_level_classes = (
+            raw_ckpt.get('classes') if isinstance(raw_ckpt, dict) else None
+        )
+        init_model_path = self.model_path
+        tmp_ckpt_path = None
+        if isinstance(raw_ckpt, dict) and 'meta' not in raw_ckpt:
+            patched = dict(raw_ckpt)
+            patched['meta'] = {}
+            fd, tmp_ckpt_path = tempfile.mkstemp(suffix='.pth')
+            os.close(fd)
+            torch.save(patched, tmp_ckpt_path)
+            init_model_path = tmp_ckpt_path
+            log.info("Checkpoint has no 'meta' key (not an mmseg Runner "
+                     "checkpoint) — loading through a temp copy patched "
+                     "with an empty one.")
+        del raw_ckpt
+
+        try:
+            self.model = _mmseg_init_model(config_path, init_model_path,
+                                           device=seg_device)
+        finally:
+            if tmp_ckpt_path is not None:
+                os.unlink(tmp_ckpt_path)
         log.info('Model loaded.')
+
+        # Prefer the class names/order baked into the checkpoint over the
+        # module-level fallback — it's the ground truth for what the model
+        # was actually trained on. The top-level 'classes' key (TRIFFID's
+        # own fine-tuning script's format) is checked *before*
+        # model.dataset_meta on purpose: when a checkpoint has no real
+        # meta.dataset_meta, mmseg's init_model silently substitutes a
+        # bogus default (observed: 19-class Cityscapes) rather than leaving
+        # it empty, so model.dataset_meta being non-empty does NOT mean
+        # it's trustworthy — ckpt_top_level_classes is the one we know is
+        # genuine (it came straight off this checkpoint, before mmseg
+        # touched anything).
+        if seg_classes is not None:
+            self.seg_classes = dict(seg_classes)
+            log.info(f'Using explicit --seg-classes override: '
+                     f'{self.seg_classes}')
+        else:
+            ckpt_classes = ckpt_top_level_classes or (
+                getattr(self.model, 'dataset_meta', None) or {}
+            ).get('classes')
+            if ckpt_classes:
+                self.seg_classes = {
+                    i: str(name).lower()
+                    for i, name in enumerate(ckpt_classes)
+                }
+                log.info(f'Using {len(self.seg_classes)} classes from '
+                         f'the checkpoint: {ckpt_classes}')
+            else:
+                self.seg_classes = dict(_SEGFORMER_DEFAULT_CLASSES)
+                log.warning(
+                    'Checkpoint carries no class names (neither '
+                    'dataset_meta nor a top-level "classes" key); falling '
+                    'back to the default 5-class ground-cover mapping '
+                    f'{self.seg_classes} — verify this matches your '
+                    'training class order, or override with --seg-classes.'
+                )
 
     def process_video(
         self,
@@ -562,17 +795,19 @@ class UAVPipeline:
             return None
         cap, fps, width, height, total = opened
 
+        tracker_desc = tracker if self.backend == 'yolo' else 'none (segformer)'
         log.info(
             f'Video: {video_path} — {width}x{height} @ {fps:.3f} fps, '
             f'{total} frames. Processing every {stride} frame(s), '
-            f'tracker={tracker}.'
+            f'backend={self.backend}, tracker={tracker_desc}.'
         )
 
-        # Fresh tracker state for this video.
-        try:
-            self.model.predictor = None
-        except Exception:
-            pass
+        # Fresh tracker state for this video (YOLO/ByteTrack only).
+        if self.backend == 'yolo':
+            try:
+                self.model.predictor = None
+            except Exception:
+                pass
 
         features = []
         frame_idx = 0
@@ -601,7 +836,10 @@ class UAVPipeline:
                         continue
                     tid = det['id']
                     last = last_emit.get(tid)
-                    # New track, untracked (-1), or enough time elapsed → emit.
+                    # New track, untracked/no-identity (-1 — always true for
+                    # the segformer backend, whose per-frame blobs have no
+                    # cross-frame track id to dedup on), or enough time
+                    # elapsed → emit.
                     if (sample_seconds <= 0 or tid < 0 or last is None
                             or timestamp_s - last >= sample_seconds):
                         features.append(_detection_to_pixel_feature(
@@ -624,24 +862,43 @@ class UAVPipeline:
 
         cap.release()
 
+        geo_dedup_removed = 0
+        if self.geo_dedup_radius_m > 0:
+            before = len(features)
+            features = self._geo_dedup(features, width, height)
+            geo_dedup_removed = before - len(features)
+            log.info(
+                f'Approximate geo-dedup (radius={self.geo_dedup_radius_m}m): '
+                f'{before} -> {len(features)} features '
+                f'({geo_dedup_removed} removed).'
+            )
+
         metadata = {
             'video': os.path.basename(video_path),
-            'model': getattr(self.model, 'ckpt_path', None) or 'unknown',
+            'backend': self.backend,
+            'model': self.model_path,
             'fps': round(fps, 3),
             'frame_width': width,
             'frame_height': height,
             'total_frames': total,
             'stride': stride,
-            'tracker': tracker,
+            'tracker': tracker if self.backend == 'yolo' else None,
             'confidence': self.conf_thresh,
-            'sample_seconds': sample_seconds,
+            'sample_seconds': (
+                sample_seconds if self.backend == 'yolo' else None
+            ),
             'classes': (
                 sorted(str(c) for c in classes) if classes is not None
                 else 'all'
             ),
-            'geometry_source': 'classes.txt',
+            'geometry_source': (
+                'classes.txt' if self.backend == 'yolo'
+                else 'segformer ground-cover taxonomy'
+            ),
             'srt_file': srt_file.name if srt_index is not None else None,
             'srt_frames': len(srt_index) if srt_index is not None else 0,
+            'geo_dedup_radius_m': self.geo_dedup_radius_m,
+            'geo_dedup_removed': geo_dedup_removed,
             'processed_frames': processed,
             'total_detections': len(features),
             'coordinate_space': (
@@ -666,7 +923,135 @@ class UAVPipeline:
 
         return collection
 
+    def _geo_dedup(self, features: list, width: int, height: int) -> list:
+        """Approximate ground-position dedup (see geo_dedup.py).
+
+        For each feature carrying SRT drone/gimbal telemetry, ray-casts its
+        pixel centroid onto an assumed flat ground plane (using
+        ``self.camera_hfov_deg`` as a guessed field of view) and attaches
+        the result as ``approx_ground_lon``/``approx_ground_lat`` — kept on
+        the output as informational fields, clearly separate from the
+        pixel-space ``geometry`` this module otherwise guarantees. Features
+        without telemetry (no SRT sidecar, or the ray missed the ground)
+        pass through unprojected and are never deduped away.
+        """
+        intrinsics = intrinsics_from_hfov(width, height, self.camera_hfov_deg)
+        for feature in features:
+            props = feature.get('properties', {})
+            required = ('drone_latitude', 'drone_longitude',
+                       'drone_altitude_m', 'drone_rel_altitude_m',
+                       'gimbal_yaw', 'gimbal_pitch', 'gimbal_roll')
+            if not all(k in props for k in required):
+                continue
+
+            geom = feature.get('geometry') or {}
+            coords = geom.get('coordinates')
+            if geom.get('type') == 'Point':
+                pts = [coords]
+            elif geom.get('type') == 'MultiPoint' and coords:
+                pts = coords
+            else:
+                continue
+            u = sum(p[0] for p in pts) / len(pts)
+            v = sum(p[1] for p in pts) / len(pts)
+
+            ground_alt = props['drone_altitude_m'] - props['drone_rel_altitude_m']
+            projected = project_pixel_to_ground(
+                u, v,
+                props['drone_latitude'], props['drone_longitude'],
+                props['drone_altitude_m'], ground_alt,
+                props['gimbal_yaw'], props['gimbal_pitch'], props['gimbal_roll'],
+                intrinsics,
+            )
+            if projected is not None:
+                props['approx_ground_lon'], props['approx_ground_lat'] = projected
+
+        return dedup_by_ground_position(features, self.geo_dedup_radius_m)
+
     def _track_frame(self, frame: np.ndarray, tracker: str) -> list:
+        """Run the configured backend on one frame, return pixel-space
+        detections. Dispatches to ``_track_frame_yolo`` or
+        ``_infer_frame_segformer`` based on ``self.backend``.
+        """
+        if self.backend == 'segformer':
+            return self._infer_frame_segformer(frame)
+        return self._track_frame_yolo(frame, tracker)
+
+    def _infer_frame_segformer(self, frame: np.ndarray) -> list:
+        """Run SegFormer semantic segmentation on one frame, return
+        pixel-space detections.
+
+        SegFormer produces one class index per pixel, not per-instance
+        masks — there's no track id to persist across frames. Each
+        non-background class's mask is split into per-frame blobs via
+        8-connectivity connected-component labeling; each blob becomes one
+        detection with ``id=-1`` (untracked — see the dedup comment in
+        ``process_video``, which always emits untracked detections) and a
+        ``feature_id`` unique within this frame so multiple blobs of the
+        same class don't collide once combined with ``frame_index`` in
+        ``_detection_to_pixel_feature``.
+        """
+        result = _mmseg_inference_model(self.model, frame)
+        pred = result.pred_sem_seg.data.squeeze(0).cpu().numpy()
+
+        # seg_logits are raw (pre-softmax) per-pixel class scores, already
+        # resized back to the original frame resolution by mmseg's
+        # EncoderDecoder.postprocess_result — softmax them for a per-blob
+        # mean confidence score.
+        logits = result.seg_logits.data
+        probs = torch.softmax(logits.float(), dim=0).cpu().numpy()
+
+        detections = []
+        for cls_id, label in self.seg_classes.items():
+            if label == 'background':
+                continue
+            mask = (pred == cls_id).astype(np.uint8)
+            if not mask.any():
+                continue
+
+            n_labels, comp = cv2.connectedComponents(mask, connectivity=8)
+            geom = _SEGFORMER_GEOMETRY.get(label, 'Polygon')
+            for comp_id in range(1, n_labels):
+                comp_mask = comp == comp_id
+                area = int(comp_mask.sum())
+                if area < self.seg_min_area:
+                    continue
+
+                confidence = float(probs[cls_id][comp_mask].mean())
+                if confidence < self.conf_thresh:
+                    continue
+
+                ys, xs = np.nonzero(comp_mask)
+                bbox = [
+                    round(float(xs.min()), 1), round(float(ys.min()), 1),
+                    round(float(xs.max()), 1), round(float(ys.max()), 1),
+                ]
+                contours, _ = cv2.findContours(
+                    (comp_mask.astype(np.uint8) * 255),
+                    cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE,
+                )
+                contour = (
+                    max(contours, key=cv2.contourArea).reshape(-1, 2)
+                    if contours else None
+                )
+
+                detections.append({
+                    'id': -1,
+                    'feature_id': f'{cls_id}-{comp_id}',
+                    'label': label,
+                    'class_id': int(cls_id),
+                    'confidence': round(confidence, 4),
+                    'bbox': bbox,
+                    'geometry_type': geom,
+                    'detection_type': 'semantic-seg',
+                    'points': _boundary_points(
+                        contour, geom, cls_id, bbox=bbox, large_area=True,
+                    ),
+                })
+
+        return detections
+
+    def _track_frame_yolo(self, frame: np.ndarray, tracker: str) -> list:
         """Run tracked YOLO-seg on one frame, return pixel-space detections.
 
         Every detection carries the persistent track ``id``, class
@@ -807,17 +1192,67 @@ def main():
     parser.add_argument('video', type=str, nargs='?', default=None,
                         help='Input video file (omit when using --poll-api)')
 
-    parser.add_argument('--model', type=str, default='best.pt',
-                        help='YOLO model path (default: best.pt)')
+    parser.add_argument('--backend', type=str, default='segformer',
+                        choices=['segformer', 'yolo'],
+                        help='Perception model backend: segformer '
+                             '(SegFormer-MiT-B4 semantic segmentation, no '
+                             'cross-frame tracking) or yolo (legacy '
+                             '63-class YOLO-seg + ByteTrack) '
+                             '(default: segformer)')
+    parser.add_argument('--model', type=str, default=None,
+                        help='Model checkpoint path (default: '
+                             'segformer_mit_b4_groundcover.pth for '
+                             '--backend segformer, best.pt for --backend '
+                             'yolo)')
     parser.add_argument('--confidence', type=float, default=0.5,
                         help='Detection confidence threshold (default: 0.5)')
     parser.add_argument('--imgsz', type=int, default=1280,
-                        help='YOLO input size (default: 1280)')
+                        help='YOLO input size, --backend yolo only '
+                             '(default: 1280)')
     parser.add_argument('--stride', type=int, default=5,
                         help='Process every Nth video frame (default: 5)')
     parser.add_argument('--tracker', type=str, default='bytetrack.yaml',
-                        help='Ultralytics tracker config: bytetrack.yaml '
-                             'or botsort.yaml (default: bytetrack.yaml)')
+                        help='Ultralytics tracker config, --backend yolo '
+                             'only: bytetrack.yaml or botsort.yaml '
+                             '(default: bytetrack.yaml)')
+    parser.add_argument('--seg-config', type=str, default=None,
+                        help='mmsegmentation config file, --backend '
+                             'segformer only (default: the bundled '
+                             'SegFormer-MiT-B4 ground-cover config)')
+    parser.add_argument('--seg-device', type=str, default='auto',
+                        help='Device for the segformer backend: cuda:0, '
+                             'cpu, or auto to pick based on GPU '
+                             'availability (default: auto)')
+    parser.add_argument('--seg-classes', type=str, default=None,
+                        help='Override the segformer class-id → label '
+                             'mapping, e.g. '
+                             '"0:background,1:building,2:tree,'
+                             '3:pavement,4:road" (default: use the '
+                             "checkpoint's own dataset_meta if present, "
+                             'else a built-in 5-class fallback)')
+    parser.add_argument('--seg-min-area', type=int, default=96,
+                        help='Minimum connected-component pixel area for '
+                             'a segformer blob to become a detection '
+                             '(default: 96)')
+    parser.add_argument('--geo-dedup-radius-m', type=float, default=None,
+                        help='Approximate ground-position dedup radius in '
+                             'metres (see geo_dedup.py): same-class '
+                             'detections within this radius of each other '
+                             '(ray-cast onto flat ground via SRT '
+                             'telemetry) are collapsed to the highest-'
+                             'confidence one. <= 0 disables it. Default: '
+                             '4.0 for --backend segformer (no cross-frame '
+                             'tracking there, so static scenery is '
+                             're-detected every processed frame), 0.0 '
+                             '(off) for --backend yolo, which already '
+                             'dedups via persistent track ids. No effect '
+                             'without an SRT telemetry sidecar.')
+    parser.add_argument('--camera-hfov-deg', type=float, default=70.0,
+                        help='Guessed camera horizontal field of view in '
+                             'degrees, used only by --geo-dedup-radius-m '
+                             "(default: 70, a rough DJI wide-camera "
+                             'estimate — override if you know the actual '
+                             'value, it directly scales the projection)')
     parser.add_argument('--sample-seconds', type=float, default=1.0,
                         help='Min seconds between emissions of the same '
                              'track id; 0 = every processed frame '
@@ -903,6 +1338,13 @@ def main():
         model_path=args.model,
         confidence=args.confidence,
         yolo_imgsz=args.imgsz,
+        backend=args.backend,
+        seg_config=args.seg_config,
+        seg_device=args.seg_device,
+        seg_classes=_parse_seg_classes(args.seg_classes),
+        seg_min_area=args.seg_min_area,
+        geo_dedup_radius_m=args.geo_dedup_radius_m,
+        camera_hfov_deg=args.camera_hfov_deg,
     )
     video_kwargs = dict(
         stride=args.stride,

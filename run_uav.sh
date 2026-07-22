@@ -13,12 +13,30 @@
 #   ./run_uav.sh help               # Show this help
 #
 # Environment variables:
-#   MODEL             YOLO model path inside container (default: /app/best.pt)
-#   CONFIDENCE        Detection threshold              (default: 0.5)
-#   IMGSZ             YOLO input size                  (default: 1280)
-#   SAMPLE_SECONDS    Min seconds between emissions of the same track id
-#                                                      (default: 1.0, 0 = every frame)
-#   TRACKER           Ultralytics tracker config       (default: bytetrack.yaml)
+#   BACKEND           segformer (default) or yolo
+#   MODEL             Model checkpoint path inside container
+#                     (default: /app/segformer_mit_b4_groundcover.pth for
+#                     BACKEND=segformer, /app/best.pt for BACKEND=yolo)
+#   CONFIDENCE        Detection confidence threshold    (default: 0.5)
+#   IMGSZ             YOLO input size, BACKEND=yolo only (default: 1280)
+#   SAMPLE_SECONDS    Min seconds between emissions of the same track id,
+#                     BACKEND=yolo only                 (default: 1.0, 0 = every frame)
+#   TRACKER           Ultralytics tracker config, BACKEND=yolo only
+#                                                        (default: bytetrack.yaml)
+#   SEG_CONFIG        mmseg config path, BACKEND=segformer only
+#                                                        (default: bundled config)
+#   SEG_DEVICE        cuda:0 / cpu / auto, BACKEND=segformer only (default: auto)
+#   SEG_CLASSES       Override class-id→label mapping, e.g.
+#                     "0:background,1:building,2:tree,3:pavement,4:road"
+#   SEG_MIN_AREA      Min connected-component pixel area (default: 96)
+#   GEO_DEDUP_RADIUS_M  Approximate ground-position dedup radius in metres
+#                     (see geo_dedup.py); <= 0 disables it. Default: 4.0
+#                     for BACKEND=segformer (no cross-frame tracking there,
+#                     so static scenery is re-detected every processed
+#                     frame), 0.0 (off) for BACKEND=yolo. No effect
+#                     without an SRT telemetry sidecar.
+#   CAMERA_HFOV_DEG   Guessed camera horizontal field of view in degrees,
+#                     used only by GEO_DEDUP_RADIUS_M      (default: 70)
 #   CLASSES           Comma-separated class ids/labels allowlist (default: all)
 #   POST_TELESTO      1 = upload result to the TELESTO backend (default: 0;
 #                     only meaningful once coordinates are geographic)
@@ -38,18 +56,37 @@ fi
 
 CONTAINER=triffid_uav_perception
 COMPOSE_FILE=docker-compose.uav.yml
-MODEL="${MODEL:-/app/best.pt}"
+BACKEND="${BACKEND:-segformer}"
+if [ "$BACKEND" = "yolo" ]; then
+    MODEL="${MODEL:-/app/best.pt}"
+else
+    MODEL="${MODEL:-/app/segformer_mit_b4_groundcover.pth}"
+fi
 CONFIDENCE="${CONFIDENCE:-0.5}"
 IMGSZ="${IMGSZ:-1280}"
 SAMPLE_SECONDS="${SAMPLE_SECONDS:-1.0}"
 TRACKER="${TRACKER:-bytetrack.yaml}"
+SEG_CONFIG="${SEG_CONFIG:-}"
+SEG_DEVICE="${SEG_DEVICE:-auto}"
+SEG_CLASSES="${SEG_CLASSES:-}"
+SEG_MIN_AREA="${SEG_MIN_AREA:-96}"
+GEO_DEDUP_RADIUS_M="${GEO_DEDUP_RADIUS_M:-}"
+CAMERA_HFOV_DEG="${CAMERA_HFOV_DEG:-70.0}"
 CLASSES="${CLASSES:-}"
 POST_TELESTO="${POST_TELESTO:-0}"
 
 # Common Python command prefix
 PY_ENV="PYTHONPATH=/app/src/triffid_uav_perception:/app/src"
 PY_CMD="python -m triffid_uav_perception.uav_node"
-PY_ARGS="--model $MODEL --confidence $CONFIDENCE --imgsz $IMGSZ"
+PY_ARGS="--backend $BACKEND --model $MODEL --confidence $CONFIDENCE --camera-hfov-deg $CAMERA_HFOV_DEG"
+[[ -n "$GEO_DEDUP_RADIUS_M" ]] && PY_ARGS="$PY_ARGS --geo-dedup-radius-m $GEO_DEDUP_RADIUS_M"
+if [ "$BACKEND" = "yolo" ]; then
+    PY_ARGS="$PY_ARGS --imgsz $IMGSZ --tracker $TRACKER --sample-seconds $SAMPLE_SECONDS"
+else
+    PY_ARGS="$PY_ARGS --seg-device $SEG_DEVICE --seg-min-area $SEG_MIN_AREA"
+    [[ -n "$SEG_CONFIG" ]] && PY_ARGS="$PY_ARGS --seg-config $SEG_CONFIG"
+    [[ -n "$SEG_CLASSES" ]] && PY_ARGS="$PY_ARGS --seg-classes $SEG_CLASSES"
+fi
 
 # ── helpers ──────────────────────────────────────────────────
 
@@ -117,10 +154,10 @@ cmd_video() {
     [[ -n "$CLASSES" ]] && extra_args="$extra_args --classes $CLASSES"
     [[ "$POST_TELESTO" == "1" ]] && extra_args="$extra_args --post-telesto"
 
-    echo "▸ Processing video: $vid → $container_path (every ${stride} frame, " \
-         "conf=${CONFIDENCE}, sample=${SAMPLE_SECONDS}s)"
+    echo "▸ Processing video: $vid → $container_path (backend=${BACKEND}, " \
+         "every ${stride} frame, conf=${CONFIDENCE})"
     docker exec -e "TELESTO_BASE_URL=${TELESTO_BASE_URL:-}" "$CONTAINER" bash -c \
-        "$PY_ENV $PY_CMD $container_path $PY_ARGS --stride $stride --tracker $TRACKER --sample-seconds $SAMPLE_SECONDS --output /app/samples$extra_args"
+        "$PY_ENV $PY_CMD $container_path $PY_ARGS --stride $stride --output /app/samples$extra_args"
     echo "✓ Done. GeoJSON in ./uav_samples/"
 }
 
