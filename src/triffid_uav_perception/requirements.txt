@@ -15,3 +15,4 @@ pytest      # unit tests (run_uav.sh test)
 # ByteTrack/BoT-SORT. Optional — only needed if you pass --backend yolo.
 ultralytics
 lapx        # ByteTrack/BoT-SORT association (ultralytics model.track)
+filelock>=3.15   # ultralytics needs AsyncFileLock; older cached wheels don't have it

@@ -564,6 +564,42 @@ def _open_video(video_path: str):
     return cap, fps, width, height, total
 
 
+def _track_color(track_id: int):
+    if track_id < 0:
+        return (150, 150, 150)
+    return (int((37 * track_id) % 255), int((97 * track_id) % 255),
+            int((173 * track_id) % 255))
+
+
+def _draw_debug_overlay(frame: np.ndarray, detections: list) -> np.ndarray:
+    """Draw bbox + label + sample points for each detection (debug video)."""
+    img = frame.copy()
+    for det in detections:
+        color = _track_color(det['id'])
+        x1, y1, x2, y2 = (int(round(v)) for v in det['bbox'])
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+        label = f"{det['label']} #{det['id']} {det['confidence']:.2f}"
+        cv2.putText(img, label, (x1, max(20, y1 - 8)),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
+        for px, py in det['points']:
+            cv2.circle(img, (int(round(px)), int(round(py))), 5, color, -1)
+    return img
+
+
+def _debug_frame_size(width: int, height: int, max_width: int):
+    """Target size for the debug video, downscaled to max_width, even dims."""
+    if width > max_width:
+        height = round(height * max_width / width)
+        width = max_width
+    return width - (width % 2), height - (height % 2)
+
+
+def _debug_video_path(video_path: str, output_dir: Optional[str]) -> Path:
+    out = Path(output_dir) if output_dir else Path(video_path).parent
+    out.mkdir(parents=True, exist_ok=True)
+    return out / f'{Path(video_path).stem}_debug.mp4'
+
+
 class UAVPipeline:
     """UAV perception pipeline: video in, pixel-space GeoJSON out.
 
@@ -728,6 +764,10 @@ class UAVPipeline:
         sample_seconds: float = 1.0,
         classes: Optional[set] = None,
         srt_path: Optional[str] = None,
+        debug_video: bool = False,
+        debug_video_seconds: float = 20.0,
+        debug_video_start_s: float = 0.0,
+        debug_video_width: int = 1280,
     ) -> Optional[dict]:
         """Run detection + tracking over a video, emit pixel-space GeoJSON.
 
@@ -763,6 +803,10 @@ class UAVPipeline:
             DJI SRT telemetry sidecar. When None, ``<video-stem>.srt`` /
             ``.SRT`` next to the video is auto-detected. Per-frame drone
             position/gimbal telemetry is attached to each feature.
+        debug_video : bool
+            Also write ``<video-stem>_debug.mp4`` with boxes/points/labels
+            drawn on top, for a ``debug_video_seconds`` window starting at
+            ``debug_video_start_s`` (downscaled to ``debug_video_width``).
 
         Returns the FeatureCollection dict, or None on failure.
         """
@@ -813,12 +857,23 @@ class UAVPipeline:
         frame_idx = 0
         processed = 0
         last_emit = {}          # track_id -> timestamp_s of last written record
+        last_debug_dets = []    # carried over onto skipped frames
         t_start = time.time()
+
+        debug_writer = None
+        debug_path = None
+        debug_start_frame = round(debug_video_start_s * fps)
+        debug_end_frame = round((debug_video_start_s + debug_video_seconds) * fps)
+        debug_size = _debug_frame_size(width, height, debug_video_width)
 
         while True:
             ret, frame = cap.read()
             if not ret:
                 break
+
+            in_debug_window = (
+                debug_video and debug_start_frame <= frame_idx < debug_end_frame
+            )
 
             if frame_idx % stride == 0:
                 detections = self._track_frame(frame, tracker)
@@ -829,11 +884,11 @@ class UAVPipeline:
                     srt_index.at(frame_idx, timestamp_s)
                     if srt_index is not None else None
                 )
-                for det in detections:
-                    if classes is not None and not (
-                        det['class_id'] in classes or det['label'] in classes
-                    ):
-                        continue
+                visible = detections if classes is None else [
+                    d for d in detections
+                    if d['class_id'] in classes or d['label'] in classes
+                ]
+                for det in visible:
                     tid = det['id']
                     last = last_emit.get(tid)
                     # New track, untracked/no-identity (-1 — always true for
@@ -849,6 +904,9 @@ class UAVPipeline:
                         if tid >= 0:
                             last_emit[tid] = timestamp_s
 
+                if in_debug_window:
+                    last_debug_dets = visible
+
                 if processed % 100 == 0:
                     elapsed = time.time() - t_start
                     rate = processed / elapsed if elapsed > 0 else 0.0
@@ -858,9 +916,25 @@ class UAVPipeline:
                         f'{rate:.1f} proc-fps)'
                     )
 
+            if in_debug_window:
+                if debug_writer is None:
+                    debug_path = _debug_video_path(video_path, output_path)
+                    debug_writer = cv2.VideoWriter(
+                        str(debug_path), cv2.VideoWriter_fourcc(*'mp4v'),
+                        fps, debug_size,
+                    )
+                    log.info(f'Recording debug video: {debug_path}')
+                annotated = _draw_debug_overlay(frame, last_debug_dets)
+                debug_writer.write(cv2.resize(annotated, debug_size))
+            elif debug_writer is not None:
+                debug_writer.release()
+                debug_writer = None
+
             frame_idx += 1
 
         cap.release()
+        if debug_writer is not None:
+            debug_writer.release()
 
         geo_dedup_removed = 0
         if self.geo_dedup_radius_m > 0:
@@ -899,6 +973,7 @@ class UAVPipeline:
             'srt_frames': len(srt_index) if srt_index is not None else 0,
             'geo_dedup_radius_m': self.geo_dedup_radius_m,
             'geo_dedup_removed': geo_dedup_removed,
+            'debug_video': debug_path.name if debug_path else None,
             'processed_frames': processed,
             'total_detections': len(features),
             'coordinate_space': (
@@ -916,6 +991,8 @@ class UAVPipeline:
             f'Done: {processed} frames processed in {elapsed:.1f}s, '
             f'{len(features)} detections emitted.'
         )
+        if debug_path:
+            log.info(f'Saved debug video: {debug_path}')
 
         if output_path:
             path = _write_geojson(collection, video_path, output_path)
@@ -1268,6 +1345,17 @@ def main():
                              '(default: auto-detect <video-stem>.srt next '
                              'to it). Attaches per-frame drone position/'
                              'gimbal properties to each feature.')
+    parser.add_argument('--debug-video', action='store_true',
+                        help='Also save <video-stem>_debug.mp4 with boxes/'
+                             'points/labels drawn on top, for a short '
+                             'window of the video (for eyeballing whether '
+                             'detections look right).')
+    parser.add_argument('--debug-video-seconds', type=float, default=20.0,
+                        help='Length of the debug video window in seconds '
+                             '(default: 20.0)')
+    parser.add_argument('--debug-video-start', type=float, default=0.0,
+                        help='Start offset of the debug video window in '
+                             'seconds (default: 0.0)')
     parser.add_argument('--post-telesto', action='store_true',
                         help='Upload the resulting FeatureCollection to the '
                              'TELESTO backend (default: off). Only meaningful '
@@ -1351,6 +1439,9 @@ def main():
         tracker=args.tracker,
         sample_seconds=args.sample_seconds,
         classes=_parse_class_filter(args.classes),
+        debug_video=args.debug_video,
+        debug_video_seconds=args.debug_video_seconds,
+        debug_video_start_s=args.debug_video_start,
     )
 
     if args.poll_api:

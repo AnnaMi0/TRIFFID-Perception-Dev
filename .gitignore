@@ -52,4 +52,4 @@ uav_images/
 uav_data/
 
 predictions_rosbag.zip
-output_rosbag/
+output_rosbag/.claude/
