@@ -564,20 +564,31 @@ def _open_video(video_path: str):
     return cap, fps, width, height, total
 
 
-def _track_color(track_id: int):
-    if track_id < 0:
-        return (150, 150, 150)
-    return (int((37 * track_id) % 255), int((97 * track_id) % 255),
-            int((173 * track_id) % 255))
+_class_color_cache = {}
+
+
+def _class_color(label: str):
+    """Visually distinct color per class label (not per track id — a
+    semantic-seg frame can have many detections of the same class and no
+    track id at all, so id-based coloring made every segformer box the
+    same grey). Colors are assigned in order of first appearance, spaced
+    by the golden angle around the hue wheel so they stay distinguishable
+    regardless of how many distinct classes show up."""
+    if label not in _class_color_cache:
+        hue = int((len(_class_color_cache) * 137.508) % 180)
+        hsv = np.uint8([[[hue, 220, 255]]])
+        b, g, r = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0][0]
+        _class_color_cache[label] = (int(b), int(g), int(r))
+    return _class_color_cache[label]
 
 
 def _draw_debug_overlay(frame: np.ndarray, detections: list) -> np.ndarray:
     """Draw bbox + label + sample points for each detection (debug video)."""
     img = frame.copy()
     for det in detections:
-        color = _track_color(det['id'])
+        color = _class_color(det['label'])
         x1, y1, x2, y2 = (int(round(v)) for v in det['bbox'])
-        cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, 3)
         label = f"{det['label']} #{det['id']} {det['confidence']:.2f}"
         cv2.putText(img, label, (x1, max(20, y1 - 8)),
                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
